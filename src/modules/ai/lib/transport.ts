@@ -3,7 +3,7 @@ import type { ChatTransport } from "ai";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 import { getModelContextLimit, type DynamicModelId, type ProviderId } from "../config";
 import { injectContext, type LiveSnapshot, type SentEnvBlocks } from "./envContext";
-import { runAgentStream, type AgentUsageDelta } from "./agent";
+import { runAgentStream, type AgentUsageDelta, type RequestFootprint } from "./agent";
 import { buildMcpToolsAsync } from "../tools/mcp";
 import { compactUiMessages } from "./compact";
 import { providerHasPromptCache } from "./cache";
@@ -157,6 +157,16 @@ async function readMemory(workspaceRoot: string | null): Promise<string | null> 
   return content;
 }
 
+export type AgentRunMetrics = RequestFootprint & {
+  correlationId: string;
+  preflightMs: number;
+  retryCount: number;
+  startedAt: number;
+  completedAt?: number;
+  totalMs?: number;
+  finishReason?: string;
+};
+
 type Deps = {
   getKeys: () => ProviderKeys;
   toolContext: ToolContext;
@@ -176,6 +186,7 @@ type Deps = {
   getOpenaiCompatibleBaseURL?: () => string | undefined;
   onStep?: (step: string | null) => void;
   onUsage?: (delta: AgentUsageDelta) => void;
+  onRunMetrics?: (metrics: AgentRunMetrics) => void;
   onCompact?: (info: { droppedCount: number; stages: CompactStages }) => void;
   onFinishMeta?: (info: {
     hitStepCap: boolean;
@@ -225,6 +236,10 @@ export function createContextAwareTransport(deps: Deps): ChatTransport<UIMessage
   return {
     async sendMessages({ messages, abortSignal }) {
       const correlationId = newCorrelationId();
+      const startedAt = performance.now();
+      const startedAtEpoch = Date.now();
+      let preflightMs = 0;
+      let retryCount = 0;
 
       // Snapshot every per-turn knob ONCE, before any await, so a mid-turn
       // settings change cannot leak into this turn or its retries. The whole
@@ -273,7 +288,20 @@ export function createContextAwareTransport(deps: Deps): ChatTransport<UIMessage
         skip ? null : readMemory(promptWorkspaceRoot),
         skip ? undefined : buildMcpToolsAsync(deps.toolContext),
       ]);
+      preflightMs = Math.round(performance.now() - startedAt);
 
+      let lastFootprint: RequestFootprint | null = null;
+      const publishMetrics = (patch: Partial<AgentRunMetrics> = {}) => {
+        if (!lastFootprint) return;
+        deps.onRunMetrics?.({
+          ...lastFootprint,
+          correlationId,
+          preflightMs,
+          retryCount,
+          startedAt: startedAtEpoch,
+          ...patch,
+        });
+      };
       let requestMessages = messages;
 
       let lastError: unknown;
@@ -310,6 +338,10 @@ export function createContextAwareTransport(deps: Deps): ChatTransport<UIMessage
             toolContext: deps.toolContext,
             onStep: deps.onStep,
             onUsage: deps.onUsage,
+            onFootprint: (footprint) => {
+              lastFootprint = footprint;
+              publishMetrics();
+            },
             onCompact: deps.onCompact,
             onOverContext: () => {
               // Streaming over-context surfaces after runAgentStream returns, so
@@ -325,7 +357,14 @@ export function createContextAwareTransport(deps: Deps): ChatTransport<UIMessage
                 deps.persistCompactedMessages?.(recovery.messages, recovery.info);
               }
             },
-            onFinishMeta: deps.onFinishMeta,
+            onFinishMeta: (info) => {
+              deps.onFinishMeta?.(info);
+              publishMetrics({
+                completedAt: Date.now(),
+                totalMs: Math.round(performance.now() - startedAt),
+                finishReason: info.finishReason,
+              });
+            },
             lmstudioBaseURL: snapshot.lmstudioBaseURL,
             openaiCompatibleBaseURL: snapshot.openaiCompatibleBaseURL,
             planMode: snapshot.planMode,
@@ -374,6 +413,8 @@ export function createContextAwareTransport(deps: Deps): ChatTransport<UIMessage
           }
 
           if (attempt < MAX_RETRIES) {
+            retryCount++;
+            publishMetrics();
             const delay = jitter(RETRY_BASE_MS * Math.pow(2, attempt));
             deps.onStep?.(`Retrying in ${Math.round(delay / 1000)}s`);
             await new Promise<void>((resolve) => setTimeout(resolve, delay));

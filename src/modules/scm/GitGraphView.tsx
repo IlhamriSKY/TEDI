@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
@@ -324,7 +324,7 @@ export function GitGraphView({
                 dotR={dotR}
                 selected={openSha === item.row.commit.sha}
                 anchorMode={anchorMode}
-                onSelect={(point) => toggle(item.row.commit.sha, point)}
+                onSelect={toggle}
               />
             ),
           )}
@@ -446,11 +446,26 @@ type RowProps = {
   dotR: number;
   selected: boolean;
   anchorMode: "row" | "mouse";
-  /** Receives the viewport point of the activating event (used in mouse mode). */
-  onSelect: (point: { x: number; y: number }) => void;
+  /** Receives the commit and the viewport point of the activating event (the
+   *  point is used in mouse mode). Takes the sha so one stable function serves
+   *  every row: a closure per row defeated the memo below. */
+  onSelect: (sha: string, point: { x: number; y: number }) => void;
 };
 
-function GraphRow({ row, graphWidth, laneW, dotR, selected, anchorMode, onSelect }: RowProps) {
+/**
+ * Memoized because opening or closing one commit changes `selected` on two rows
+ * and nothing on the other 498, each of which is an SVG, a tooltip and an
+ * avatar. They all re-rendered on every click before.
+ */
+const GraphRow = memo(function GraphRow({
+  row,
+  graphWidth,
+  laneW,
+  dotR,
+  selected,
+  anchorMode,
+  onSelect,
+}: RowProps) {
   const { commit, lane, laneIn, laneOut, branchedLanes } = row;
   const midY = ROW_H / 2;
   const myX = laneX(lane, laneW);
@@ -564,15 +579,22 @@ function GraphRow({ row, graphWidth, laneW, dotR, selected, anchorMode, onSelect
       // Pinned, not "however tall the content turns out": the SVG beside it
       // draws exactly ROW_H of lane line, so anything that grows the text
       // column (a wrapping ref chip did) opens a gap in every branch line.
-      style={{ height: ROW_H }}
+      // The height being fixed is also what lets `content-visibility` skip the
+      // layout and paint of every row scrolled out of view at no cost in
+      // scroll accuracy: the placeholder is exactly as tall as the row.
+      style={{
+        height: ROW_H,
+        contentVisibility: "auto",
+        containIntrinsicSize: `auto ${ROW_H}px`,
+      }}
       role="button"
       tabIndex={0}
-      onClick={(e) => onSelect({ x: e.clientX, y: e.clientY })}
+      onClick={(e) => onSelect(commit.sha, { x: e.clientX, y: e.clientY })}
       onKeyDown={(e) => {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
           const r = e.currentTarget.getBoundingClientRect();
-          onSelect({ x: r.right, y: r.top });
+          onSelect(commit.sha, { x: r.right, y: r.top });
         }
       }}
     >
@@ -769,4 +791,4 @@ function GraphRow({ row, graphWidth, laneW, dotR, selected, anchorMode, onSelect
       </Tooltip>
     </li>
   );
-}
+});

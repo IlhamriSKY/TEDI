@@ -670,7 +670,7 @@ const CORE_BLOCKS: readonly PromptBlock[] = [
   {
     sections: [
       {
-        text: `Each user message opens with an \`<env>\` block: \`workspace_root\`, \`active_terminal_cwd\`, optional \`active_file\`, \`terminals\`. Only the newest is current, and it is rebuilt between your tool calls, so a pane you just opened is already in it. Name a terminal as \`#<ordinal>\`; the user can click it.`,
+        text: `Each user message opens with an \`<env>\` block: \`workspace_root\`, \`active_terminal_cwd\`, optional \`active_file\`, \`terminals\`. Only the newest is current, and it is from when the user sent that message: a pane you opened since is not in it. Name a terminal as \`#<ordinal>\`; the user can click it.`,
       },
     ],
   },
@@ -713,9 +713,7 @@ const CORE_BLOCKS: readonly PromptBlock[] = [
  * exactly the failure this whole structure exists to prevent.
  */
 export const PROMPT_TAGGED_TOOLS: readonly string[] = [
-  ...new Set(
-    CORE_BLOCKS.flatMap((b) => b.sections.flatMap((sec) => sec.needs ?? [])),
-  ),
+  ...new Set(CORE_BLOCKS.flatMap((b) => b.sections.flatMap((sec) => sec.needs ?? []))),
 ].sort();
 
 /** The prompt with every tool on. This is what Settings shows as the editable

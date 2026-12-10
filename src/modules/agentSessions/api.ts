@@ -59,18 +59,39 @@ export const resumeHint = (s: AgentSession): string =>
 
 export type SessionGroup = { key: string; label: string; path: string; sessions: AgentSession[] };
 
+/** The folder a session is listed under: where it ran, else its project handle. */
+const folderOf = (s: AgentSession) =>
+  s.cwd ? toForwardSlash(s.cwd) : s.project || "(unknown folder)";
+
+/** A search split into its words, lowercased. Blank is no search. */
+export const searchTerms = (query: string): string[] =>
+  query.toLowerCase().split(/\s+/).filter(Boolean);
+
+/**
+ * Whether a session matches a search: EVERY word has to be found, each in any
+ * of its title, folder path, branch, CLI name or id. So "api rate" finds the
+ * session titled "Rate limit" in the `api` folder, which a single substring
+ * over the title or the path could not.
+ */
+export function sessionMatches(s: AgentSession, terms: string[]): boolean {
+  if (terms.length === 0) return true;
+  const agent = SESSION_AGENTS.find((a) => a.id === s.agent)?.label ?? s.agent;
+  const hay = `${s.title}\n${folderOf(s)}\n${s.branch ?? ""}\n${agent}\n${s.id}`.toLowerCase();
+  return terms.every((t) => hay.includes(t));
+}
+
 /**
  * One folder row per working directory, newest activity first (the list arrives
  * sorted by time, so first-seen order is already that). Keyed case-insensitively
  * and slash-normalised: Windows hands back `D:\x` and `d:/x` for one folder.
- * `filter` matches the title or the folder path.
+ * `filter` is a search; see `sessionMatches`.
  */
 export function groupSessions(list: AgentSession[], filter: string): SessionGroup[] {
-  const q = filter.trim().toLowerCase();
+  const terms = searchTerms(filter);
   const groups = new Map<string, SessionGroup>();
   for (const s of list) {
-    const path = s.cwd ? toForwardSlash(s.cwd) : s.project || "(unknown folder)";
-    if (q && !s.title.toLowerCase().includes(q) && !path.toLowerCase().includes(q)) continue;
+    if (!sessionMatches(s, terms)) continue;
+    const path = folderOf(s);
     const key = path.toLowerCase();
     let g = groups.get(key);
     if (!g) {
@@ -158,12 +179,8 @@ registerBridge({
   },
   agentSessions: async (filter?: string | null) => {
     const { sessions, errors } = await listAllSessions();
-    const q = filter?.trim().toLowerCase();
-    const hits = q
-      ? sessions.filter(
-          (s) => s.title.toLowerCase().includes(q) || s.cwd?.toLowerCase().includes(q),
-        )
-      : sessions;
+    const terms = searchTerms(filter ?? "");
+    const hits = sessions.filter((s) => sessionMatches(s, terms));
     return {
       total: hits.length,
       errors,
@@ -426,6 +443,23 @@ const inFolder = (groupKey: string, folderKey: string) =>
 export const PINNED_SECTION = "Pinned";
 export const RUNNING_SECTION = "Running elsewhere";
 
+/** What the History filter menu narrows the list to. All off is the whole list. */
+export type HistoryFilter = {
+  /** One CLI's sessions only. */
+  agent: SessionAgent | null;
+  /** Last active within this many days. */
+  withinDays: number | null;
+  /** Only sessions that can still be resumed (their folder exists). */
+  resumable: boolean;
+};
+
+export const NO_HISTORY_FILTER: HistoryFilter = { agent: null, withinDays: null, resumable: false };
+
+export const historyFilterActive = (f: HistoryFilter): boolean =>
+  f.agent !== null || f.withinDays !== null || f.resumable;
+
+const DAY_MS = 86_400_000;
+
 /**
  * The History list: every session nothing is running, since those are Agents rows.
  * Pins first, then by day, each newest first. `folderKey` narrows it to one project.
@@ -439,14 +473,21 @@ export function historySections(
     openKeys: Set<string>;
     pinnedKeys: Set<string>;
     now: number;
+    /** The filter menu's choices; absent is no filter. */
+    only?: HistoryFilter;
   },
 ): { label: string; cards: { s: AgentSession; folder: string }[] }[] {
-  const { filter, folderKey, openKeys, pinnedKeys, now } = opts;
+  const { filter, folderKey, openKeys, pinnedKeys, now, only = NO_HISTORY_FILTER } = opts;
+  const since = only.withinDays === null ? null : now - only.withinDays * DAY_MS;
+  const kept = (s: AgentSession) =>
+    (only.agent === null || s.agent === only.agent) &&
+    (since === null || s.modifiedMs >= since) &&
+    (!only.resumable || canResume(s));
   const cards = groupSessions(list, filter)
     .filter((g) => folderKey === null || inFolder(g.key, folderKey))
     .flatMap((g) =>
       g.sessions
-        .filter((s) => !openKeys.has(sessionKey(s)))
+        .filter((s) => !openKeys.has(sessionKey(s)) && kept(s))
         .map((s) => ({ s, folder: g.label, pinned: pinnedKeys.has(sessionKey(s)) })),
     )
     .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.s.modifiedMs - a.s.modifiedMs);

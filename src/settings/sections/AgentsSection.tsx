@@ -29,11 +29,18 @@ import { newAgentId, useAgentsStore } from "@/modules/ai/store/agentsStore";
 import { newSnippetId, useSnippetsStore } from "@/modules/ai/store/snippetsStore";
 import { Switch } from "@/components/ui/switch";
 import { usePreferencesStore } from "@/modules/settings/preferences";
-import { setCustomInstructions, setDebugEnabled } from "@/modules/settings/store";
+import {
+  APPROVAL_MODE_META,
+  setApprovalMode,
+  setCustomInstructions,
+  setDebugEnabled,
+  type ApprovalMode,
+} from "@/modules/settings/store";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Label } from "../components/Label";
 import { SectionHeader } from "../components/SectionHeader";
 import { SettingRow } from "../components/SettingRow";
+import { SettingSelect } from "../components/SettingSelect";
 import { SystemPromptsCard } from "./components/SystemPromptsCard";
 import { SubagentsCard } from "./components/SubagentsCard";
 import { McpServersCard } from "./components/McpServersCard";
@@ -51,7 +58,13 @@ const ICON_OPTIONS: AgentIconId[] = [
   "spark",
 ];
 
+const APPROVAL_MODE_OPTIONS = (Object.keys(APPROVAL_MODE_META) as ApprovalMode[]).map((mode) => ({
+  value: mode,
+  label: APPROVAL_MODE_META[mode].label,
+}));
+
 export function AgentsSection() {
+  const approvalMode = usePreferencesStore((s) => s.approvalMode);
   const customInstructions = usePreferencesStore((s) => s.customInstructions);
   const debugEnabled = usePreferencesStore((s) => s.debugEnabled);
   const customAgents = useAgentsStore((s) => s.customAgents);
@@ -152,6 +165,21 @@ export function AgentsSection() {
       <SubagentsCard />
 
       <McpServersCard />
+
+      {/* The mode the "Always allowed" list below is read against. It was only
+          on the agent switcher in the chat, so this page explained Ask and Semi
+          without showing which one was on. */}
+      <SettingRow
+        title="Approval mode"
+        description={`${APPROVAL_MODE_META[approvalMode].description}. Applies to every chat, and is the same choice as on the agent switcher.`}
+      >
+        <SettingSelect
+          label="Approval mode"
+          value={approvalMode}
+          options={APPROVAL_MODE_OPTIONS}
+          onChange={(v) => void setApprovalMode(v)}
+        />
+      </SettingRow>
 
       <ApprovalRulesCard />
 
@@ -582,7 +610,7 @@ function SnippetEditorDialog({
               <Label>Handle</Label>
               <div className="relative">
                 <span className="text-muted-foreground absolute top-1/2 left-2 -translate-y-1/2 font-mono text-[11.5px]">
-                  #
+                  &gt;
                 </span>
                 <Input
                   value={draft.handle}

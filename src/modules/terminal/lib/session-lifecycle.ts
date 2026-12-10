@@ -71,7 +71,7 @@ import {
   scheduleSshReconnect,
   writeSshBanner,
 } from "./ssh-session";
-import { loadWebglRenderer, syncRendererForWallpaper } from "./webgl";
+import { disposeWebglRenderer, loadWebglRenderer, syncRendererForWallpaper } from "./webgl";
 
 /**
  * Synthesize the OSC 133 command lifecycle for shells that emit no pre-exec
@@ -701,6 +701,12 @@ export function attachSession(
 
   if (firstAttach && !s.webglAddon && s.webglEnabled && !wallpaperActive()) {
     loadWebglRenderer(s);
+  } else if (!firstAttach) {
+    // Back from a detach, which handed the GL context and the unbatched output
+    // stream back (see `detachSession`). The caller has set `s.visible` for the
+    // pane this is now, and the element is in the document again.
+    syncRendererForWallpaper(s);
+    syncPtyVisible(s);
   }
 
   if (!s.pty && !s.ptyOpening) {
@@ -895,6 +901,14 @@ export function detachSession(leafId: number): void {
     s.ptyTimer = null;
   }
   s.callbacks = {};
+  // A detached pane is on no screen. Switching workspace unmounts the old
+  // workspace's panes while their sessions live on, and nothing told those
+  // sessions: each one that was showing kept its GL context and atlas, counted
+  // against Chromium's ~16 contexts, and kept receiving one webview message
+  // per 8 ms frame instead of one per 100 ms. `attachSession` takes both back.
+  s.visible = false;
+  syncRendererForWallpaper(s);
+  syncPtyVisible(s);
 }
 
 export function disposeSession(leafId: number): void {
@@ -912,6 +926,9 @@ export function disposeSession(leafId: number): void {
   if (s.ptyTimer) clearTimeout(s.ptyTimer);
   if (s.noDataTimer) clearTimeout(s.noDataTimer);
   s.pty?.close();
+  // Before the terminal: left to `term.dispose()`, the addon's renderer keeps a
+  // timer that pins the whole terminal and its buffer in memory for good.
+  disposeWebglRenderer(s);
   s.term.dispose();
   sessions.delete(leafId);
   useTerminalTitles.getState().clearTitle(leafId);

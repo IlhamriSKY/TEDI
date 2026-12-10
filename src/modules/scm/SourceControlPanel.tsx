@@ -295,6 +295,8 @@ export function SourceControlPanel({
   const browseRoot = useSshBrowseStore((s) => (s.sessionId === sshSessionId ? s.root : null));
   const sshAnchor = browseRoot ?? sshCwd;
   const inFlightRef = useRef(false);
+  /** The last status handed to `setStatus`, serialized; see `fetchStatus`. */
+  const statusJsonRef = useRef("");
   const rootRef = useRef(rootPath);
   const sshRef = useRef<{ sessionId: number | null; cwd: string | null }>({
     sessionId: sshSessionId,
@@ -361,6 +363,7 @@ export function SourceControlPanel({
     const { sessionId, cwd } = sshRef.current;
     const isRemote = sessionId !== null;
     if (!isRemote && !cur) {
+      statusJsonRef.current = "";
       setStatus(null);
       setStatusKey("");
       return;
@@ -377,7 +380,15 @@ export function SourceControlPanel({
     try {
       const s = isRemote ? await gitStatusSsh(sessionId, cwd ?? "") : await gitStatus(cur!);
       if (targetRef.current === target) {
-        setStatus(s);
+        // A refresh that found nothing new keeps the object the panel already
+        // holds, so the sort, the three section lists and every row under them
+        // are left alone. Most refreshes are that: a watcher fires for a write
+        // that changed no status, and the safety poll fires for nothing at all.
+        const json = JSON.stringify(s);
+        if (json !== statusJsonRef.current) {
+          statusJsonRef.current = json;
+          setStatus(s);
+        }
         setStatusKey(
           s.isRepo && s.root ? `${isRemote ? `ssh:${sessionId}` : "local"}:${s.root}` : "",
         );
@@ -392,6 +403,7 @@ export function SourceControlPanel({
         // `connected` within a tick, which clears `remote` and unmounts the
         // banner anyway.
         setError(String(e));
+        statusJsonRef.current = "";
         setStatus(null);
         setStatusKey("");
       }
@@ -466,9 +478,7 @@ export function SourceControlPanel({
   // remote one has no watcher and keeps the poll.
   useRepoRefresh(
     // A change that only moved the ignored list cannot change a status.
-    (change) => {
-      if (!change || change.tracked) void fetchStatus(true);
-    },
+    (change) => (!change || change.tracked ? fetchStatus(true) : undefined),
     !remote && status?.isRepo ? status.root : null,
     showingRows,
   );
@@ -548,6 +558,22 @@ export function SourceControlPanel({
     },
     [runOp],
   );
+
+  // What the change rows call. They are memoized, and `setStaged` / `openDiff`
+  // are rebuilt on every status and every busy flip, so the rows get wrappers
+  // that never change and read the current handler when one is actually used.
+  const rowActions = useRef({ setStaged, openDiff });
+  rowActions.current = { setStaged, openDiff };
+  const rowSetStaged = useCallback(
+    (changes: GitChange[], stage: boolean) => rowActions.current.setStaged(changes, stage),
+    [],
+  );
+  const rowOpenDiff = useCallback(
+    (c: GitChange, pin?: boolean) => rowActions.current.openDiff(c, pin),
+    [],
+  );
+  const askDiscard = useCallback((changes: GitChange[]) => setConfirmDiscard(changes), []);
+  const askDiscardOne = useCallback((c: GitChange) => setConfirmDiscard([c]), []);
 
   const doDiscard = useCallback(
     (changes: GitChange[]) => {
@@ -1062,27 +1088,27 @@ export function SourceControlPanel({
             // Checking a conflict stages it, which is exactly how git records
             // "I resolved this". Without it the panel could show a conflict but
             // never let the user finish the merge.
-            onSetStaged={setStaged}
-            onClickDiff={remote ? undefined : openDiff}
-            onDiscardOne={(c) => setConfirmDiscard([c])}
+            onSetStaged={rowSetStaged}
+            onClickDiff={remote ? undefined : rowOpenDiff}
+            onDiscardOne={askDiscardOne}
           />
           <ChangeSection
             title="Staged Changes"
             changes={staged}
             busy={busy !== null}
-            onSetStaged={setStaged}
-            onDiscard={(cs) => setConfirmDiscard(cs)}
-            onClickDiff={remote ? undefined : openDiff}
-            onDiscardOne={(c) => setConfirmDiscard([c])}
+            onSetStaged={rowSetStaged}
+            onDiscard={askDiscard}
+            onClickDiff={remote ? undefined : rowOpenDiff}
+            onDiscardOne={askDiscardOne}
           />
           <ChangeSection
             title="Changes"
             changes={unstaged}
             busy={busy !== null}
-            onSetStaged={setStaged}
-            onDiscard={(cs) => setConfirmDiscard(cs)}
-            onClickDiff={remote ? undefined : openDiff}
-            onDiscardOne={(c) => setConfirmDiscard([c])}
+            onSetStaged={rowSetStaged}
+            onDiscard={askDiscard}
+            onClickDiff={remote ? undefined : rowOpenDiff}
+            onDiscardOne={askDiscardOne}
           />
           {/* Every section returns null when it has no rows, so without this a
             filter that matches nothing leaves a blank panel that reads as "no

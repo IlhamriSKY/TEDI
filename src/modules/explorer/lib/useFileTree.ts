@@ -254,6 +254,20 @@ export function useFileTree(rootPath: string | null, options?: Options) {
   const [watching, setWatching] = useState(false);
   const pausedRef = useRef(Boolean(options?.paused));
   pausedRef.current = Boolean(options?.paused);
+  /** What the watcher reported while TEDI was not the window in use. */
+  const missedRef = useRef<FsChange | null>(null);
+  // Reaches the tree through refs only, so any render's copy does the same.
+  const applyChange = (change: FsChange) => {
+    if (change.rescan || change.dirs.length === 0) {
+      refreshAllLoadedRef.current();
+      return;
+    }
+    for (const dir of change.dirs) {
+      if (fetchGen.current.has(dir) || nodesRef.current[dir]) {
+        void fetchChildrenRef.current(dir, { silent: true });
+      }
+    }
+  };
   useEffect(() => {
     if (!rootPath) {
       setWatching(false);
@@ -262,33 +276,25 @@ export function useFileTree(rootPath: string | null, options?: Options) {
     let cancelled = false;
     let timer: number | null = null;
     let pending: FsChange | null = null;
+    const merge = (a: FsChange | null, b: FsChange): FsChange =>
+      a ? { dirs: [...new Set([...a.dirs, ...b.dirs])], rescan: a.rescan || b.rescan } : b;
     const flush = () => {
       timer = null;
       const change = pending;
       pending = null;
-      if (!change) return;
-      if (change.rescan || change.dirs.length === 0) {
-        refreshAllLoadedRef.current();
-        return;
-      }
-      for (const dir of change.dirs) {
-        if (fetchGen.current.has(dir) || nodesRef.current[dir]) {
-          void fetchChildrenRef.current(dir, { silent: true });
-        }
-      }
+      if (change) applyChange(change);
     };
     const watch = watchTree(rootPath, (change) => {
       // A backgrounded window takes the refresh when it returns, via the poll's
-      // resume path; doing it now would only race the cold disk cache.
-      if (document.visibilityState !== "visible" || !document.hasFocus()) return;
+      // resume path; doing it now would only race the cold disk cache. What
+      // moved is kept, so the return re-reads those listings and no others.
+      if (document.visibilityState !== "visible" || !document.hasFocus()) {
+        missedRef.current = merge(missedRef.current, change);
+        return;
+      }
       // A collapsed tree catches up on expand (the resume effect below).
       if (pausedRef.current) return;
-      pending = pending
-        ? {
-            dirs: [...new Set([...pending.dirs, ...change.dirs])],
-            rescan: pending.rescan || change.rescan,
-          }
-        : change;
+      pending = merge(pending, change);
       if (timer === null) timer = window.setTimeout(flush, WATCH_COALESCE_MS);
     });
     void watch.active.then((ok) => {
@@ -298,6 +304,7 @@ export function useFileTree(rootPath: string | null, options?: Options) {
       cancelled = true;
       watch.dispose();
       if (timer !== null) window.clearTimeout(timer);
+      missedRef.current = null;
       setWatching(false);
     };
     // `rootPath` only: the handler reaches the tree through refs, so depending
@@ -309,11 +316,22 @@ export function useFileTree(rootPath: string | null, options?: Options) {
   // focus/visibility (immediate), interval while focused, FS_REFRESH_EVENT
   // (targeted or full). Polling pauses on blur/hidden, and slows to the safety
   // cadence once the watcher above is live.
+  //
+  // With a watcher, a return to the window re-reads only the listings it saw
+  // change while TEDI was away, and nothing when it saw nothing. It used to
+  // re-read every loaded directory on every return, one `fs_read_dir` per
+  // expanded folder, to learn almost every time that none had moved.
   const paused = Boolean(options?.paused);
   useVisibilityPoll(
     () => refreshAllLoadedRef.current(),
     watching ? SAFETY_REFRESH_MS : AUTO_REFRESH_MS,
     Boolean(rootPath) && !paused,
+    () => {
+      if (!watching) return refreshAllLoadedRef.current();
+      const change = missedRef.current;
+      missedRef.current = null;
+      if (change) applyChange(change);
+    },
   );
 
   // Catch up on whatever changed while the tree was paused.

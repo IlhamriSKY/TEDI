@@ -54,7 +54,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Semaphore};
 use uuid::Uuid;
 
 use crate::modules::ids::app_data_dir;
@@ -74,6 +74,20 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// grow a buffer without limit.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_MAX_BYTES: u64 = 1024;
+const REQUEST_MAX_BYTES: usize = 1024 * 1024;
+const MAX_CONNECTIONS: usize = 16;
+const MAX_PENDING_CALLS: usize = 64;
+
+static CONNECTIONS: OnceLock<Semaphore> = OnceLock::new();
+static WEBVIEW_CALLS: OnceLock<Semaphore> = OnceLock::new();
+
+fn connections() -> &'static Semaphore {
+    CONNECTIONS.get_or_init(|| Semaphore::new(MAX_CONNECTIONS))
+}
+
+fn webview_calls() -> &'static Semaphore {
+    WEBVIEW_CALLS.get_or_init(|| Semaphore::new(MAX_PENDING_CALLS))
+}
 
 /// A request from a connected client.
 #[derive(Deserialize)]
@@ -196,6 +210,75 @@ const GATED_CAPABILITIES: &[(&str, &str)] = &[
 /// Capabilities that act on one extension, named by their first argument.
 const EXTENSION_CAPABILITIES: &[&str] = &["runExtensionCommand", "panelOpen"];
 
+/// Every frontend capability reachable from the shipped MCP verbs. Dynamic extension
+/// commands still flow through `runExtensionCommand`, so extension ids never become
+/// capabilities and cannot punch holes in this boundary.
+const WEBVIEW_CAPABILITIES: &[&str] = &[
+    "agentSession",
+    "agentSessions",
+    "ai",
+    "aiMessages",
+    "aiNew",
+    "aiSend",
+    "aiStop",
+    "aiSwitch",
+    "editorSave",
+    "editors",
+    "extControl",
+    "extensions",
+    "focusPaneVerified",
+    "focusedLeaf",
+    "lsp",
+    "listCommands",
+    "notes",
+    "openFile",
+    "paneClose",
+    "paneConsolidate",
+    "paneGroup",
+    "paneOpen",
+    "panePin",
+    "panePlace",
+    "paneRename",
+    "paneRotate",
+    "panes",
+    "panelOpen",
+    "runCommandStrict",
+    "runExtensionCommand",
+    "scheduleCancel",
+    "scheduleCreate",
+    "schedules",
+    "setSetting",
+    "settings",
+    "sftp",
+    "skills",
+    "sshConnect",
+    "sshConnections",
+    "sshExec",
+    "sshForward",
+    "state",
+    "statusItems",
+    "termAltScreen",
+    "termInject",
+    "termList",
+    "termProbe",
+    "termRun",
+    "termTails",
+    "text",
+    "workspaces",
+    "workspaceCreate",
+    "workspaceRemove",
+    "workspaceRename",
+    "workspaceSwitch",
+    "workspaceView",
+    "worktree",
+];
+
+fn is_known_capability(capability: &str) -> bool {
+    capability == mcp_devtools::CAPABILITY
+        || capability == mcp_devtools::LOGS_CAPABILITY
+        || WEBVIEW_CAPABILITIES.contains(&capability)
+}
+
 fn is_gated(capability: &str) -> bool {
     EXTENSION_CAPABILITIES.contains(&capability)
         || GATED_CAPABILITIES.iter().any(|(c, _)| *c == capability)
@@ -257,8 +340,14 @@ pub fn start(app: AppHandle) {
         loop {
             match listener.accept().await {
                 Ok(stream) => {
+                    let Ok(permit) = connections().try_acquire() else {
+                        log::warn!("mcp bridge: connection limit reached");
+                        drop(stream);
+                        continue;
+                    };
                     let app = app.clone();
                     tauri::async_runtime::spawn(async move {
+                        let _permit = permit;
                         if let Err(e) = serve(app, stream).await {
                             log::debug!("mcp bridge client ended: {e}");
                         }
@@ -321,9 +410,9 @@ async fn serve(
         return Ok(());
     }
     tx.write_all(b"{\"ok\":true}\n").await?;
-    // Past the door now, and a real request carries a whole query result.
+    // Bound every post-auth frame too. A valid token does not make an accidental
+    // megabyte stream harmless, and one tool result still fits comfortably here.
     reader.get_mut().set_limit(u64::MAX);
-    let mut lines = reader.lines();
 
     // Releases this connection's share of the DevTools console capture on EVERY
     // way out of this function, including the `?` on a write to a client that
@@ -333,7 +422,23 @@ async fn serve(
         armed: false,
     };
 
-    while let Some(line) = lines.next_line().await? {
+    loop {
+        let mut line = String::new();
+        reader.get_mut().set_limit((REQUEST_MAX_BYTES + 1) as u64);
+        let read = reader.read_line(&mut line).await?;
+        reader.get_mut().set_limit(u64::MAX);
+        if read == 0 {
+            break;
+        }
+        if line.len() > REQUEST_MAX_BYTES || !line.ends_with('\n') {
+            let msg = serde_json::json!({
+                "id": 0,
+                "ok": false,
+                "error": format!("request frame exceeds {REQUEST_MAX_BYTES} bytes"),
+            });
+            tx.write_all(format!("{msg}\n").as_bytes()).await?;
+            break;
+        }
         if line.trim().is_empty() {
             continue;
         }
@@ -345,34 +450,39 @@ async fn serve(
                 continue;
             }
         };
-        let reply = match req.name.as_str() {
-            // Answered here, in Rust: these are the DevTools Protocol, which the
-            // webview cannot speak to itself. See `mcp_devtools`.
-            mcp_devtools::CAPABILITY => match mcp_devtools::refusal(&req.args) {
-                Some(why) => failure(why),
-                None => {
-                    // Capturing the console is a side benefit here: a failure to
-                    // start it must not cost the click or the screenshot.
-                    let _ = devtools.arm().await;
-                    outcome(mcp_devtools::call(&app, &req.args).await)
-                }
-            },
-            // Here it is the whole answer, so a failure to capture IS the reply
-            // ("Windows only"), not an empty list that reads as a quiet page.
-            mcp_devtools::LOGS_CAPABILITY => match devtools.arm().await {
-                Ok(()) => outcome(Ok(serde_json::Value::Array(mcp_devtools::logs()))),
-                Err(why) => failure(why),
-            },
-            // The table is consulted before the file is read, so an ungated call
-            // (nearly all of them) costs no disk.
-            name if is_gated(name) => {
-                match mcp_devtools::settings_json().and_then(|s| switched_off(name, &req.args, &s))
-                {
+        let reply = if !is_known_capability(&req.name) {
+            failure(format!("unknown bridge capability \"{}\"", req.name))
+        } else {
+            match req.name.as_str() {
+                // Answered here, in Rust: these are the DevTools Protocol, which the
+                // webview cannot speak to itself. See `mcp_devtools`.
+                mcp_devtools::CAPABILITY => match mcp_devtools::refusal(&req.args) {
                     Some(why) => failure(why),
-                    None => call_webview(&app, &req.name, req.args).await,
+                    None => {
+                        // Capturing the console is a side benefit here: a failure to
+                        // start it must not cost the click or the screenshot.
+                        let _ = devtools.arm().await;
+                        outcome(mcp_devtools::call(&app, &req.args).await)
+                    }
+                },
+                // Here it is the whole answer, so a failure to capture IS the reply
+                // ("Windows only"), not an empty list that reads as a quiet page.
+                mcp_devtools::LOGS_CAPABILITY => match devtools.arm().await {
+                    Ok(()) => outcome(Ok(serde_json::Value::Array(mcp_devtools::logs()))),
+                    Err(why) => failure(why),
+                },
+                // The table is consulted before the file is read, so an ungated call
+                // (nearly all of them) costs no disk.
+                name if is_gated(name) => {
+                    match mcp_devtools::settings_json()
+                        .and_then(|s| switched_off(name, &req.args, &s))
+                    {
+                        Some(why) => failure(why),
+                        None => call_webview(&app, &req.name, req.args).await,
+                    }
                 }
+                _ => call_webview(&app, &req.name, req.args).await,
             }
-            _ => call_webview(&app, &req.name, req.args).await,
         };
         let out = serde_json::json!({
             "id": req.id,
@@ -433,6 +543,11 @@ fn outcome(result: Result<serde_json::Value, String>) -> BridgeReply {
 
 /// Ask the webview to run one capability and wait for its answer.
 async fn call_webview(app: &AppHandle, name: &str, args: Vec<serde_json::Value>) -> BridgeReply {
+    let Ok(_permit) = webview_calls().try_acquire() else {
+        return failure(format!(
+            "TEDI is busy: {MAX_PENDING_CALLS} bridge calls are already pending"
+        ));
+    };
     // `get_webview`, NOT `get_webview_window`. A `WebviewWindow` is the
     // one-window-one-webview wrapper, so the lookup stops matching the moment
     // anything attaches a second webview to the main window. Asking for the
@@ -528,6 +643,16 @@ mod tests {
         assert!(switched_off("runExtensionCommand", &args("tedi.browser"), &off).is_none());
         assert!(switched_off("runExtensionCommand", &[], &off).is_none());
         assert!(is_gated("panelOpen") && is_gated("aiSend") && !is_gated("state"));
+    }
+
+    #[test]
+    fn only_the_explicit_surface_reaches_the_webview() {
+        assert!(is_known_capability("state"));
+        assert!(is_known_capability("runExtensionCommand"));
+        assert!(is_known_capability(mcp_devtools::CAPABILITY));
+        assert!(!is_known_capability("totallyUnknown"));
+        assert_eq!(connections().available_permits(), MAX_CONNECTIONS);
+        assert_eq!(webview_calls().available_permits(), MAX_PENDING_CALLS);
     }
 
     #[tokio::test]

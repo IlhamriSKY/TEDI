@@ -796,7 +796,9 @@ fn observe_process_failure(
             let id = pane_id.clone();
             let _ = app.run_on_main_thread(move || {
                 // Its environment died with that process, for every pane.
-                ENVIRONMENT.set(None);
+                // Taken, then dropped: `set` would release the COM object while
+                // the cell is still borrowed, and a release can pump messages.
+                drop(ENVIRONMENT.take());
                 let gone = PANES.with_borrow_mut(|panes| panes.remove(&id));
                 drop(gone);
             });
@@ -1043,7 +1045,7 @@ pub async fn close(app: tauri::AppHandle, pane_id: String) -> Result<(), String>
         let gone = PANES.with_borrow_mut(|panes| panes.remove(&pane_id));
         drop(gone);
         if PANES.with_borrow(HashMap::is_empty) {
-            ENVIRONMENT.set(None);
+            drop(ENVIRONMENT.take());
         }
     })
     .await

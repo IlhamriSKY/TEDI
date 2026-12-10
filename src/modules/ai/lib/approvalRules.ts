@@ -141,8 +141,13 @@ function str(v: unknown): string {
  * Verbs a card never makes permanent. Real input can press the Allow button on the next card, and
  * `lsp` can run the build scripts of whichever repository it is asked about, while a rule holds in
  * every project.
+ *
+ * `sftp` and `schedule` are here because a rule names the VERB, not what it was asked to do: one
+ * "Always allow" on an `sftp list` card also approved every later upload, download, write and
+ * delete, to and from any local path, and one on a `schedule` card approved any command a later
+ * call cared to schedule.
  */
-const ALWAYS_ASK = new Set(["keys", "type_text", "click", "drag", "lsp"]);
+const ALWAYS_ASK = new Set(["keys", "type_text", "click", "drag", "lsp", "sftp", "schedule"]);
 
 /**
  * What a rule for the `tedi` tool names: one verb, and for `sh` one command prefix under the same

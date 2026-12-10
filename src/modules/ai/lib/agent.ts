@@ -74,6 +74,20 @@ import {
   stripToolResultMedia,
 } from "./toolHistory";
 
+/**
+ * Anthropic ids the installed `@ai-sdk/anthropic` has no entry for. It sends
+ * those with `max_tokens: 4096`, its fallback for an unknown model, which cut
+ * any longer reply or file write off mid-way. Each gets an explicit cap until
+ * the SDK is upgraded to one that knows it; then the entry goes.
+ */
+const ANTHROPIC_OUTPUT_CAPS: Record<string, number> = {
+  "claude-sonnet-5": 32_000,
+};
+
+function anthropicOutputCap(provider: ProviderId, modelId: string): { maxOutputTokens?: number } {
+  const cap = provider === "anthropic" ? ANTHROPIC_OUTPUT_CAPS[modelId] : undefined;
+  return cap ? { maxOutputTokens: cap } : {};
+}
 export const TOOL_LABELS: Record<string, (input: Record<string, unknown>) => string> = {
   read_file: (i) => `Reading ${shortPath(i.path)}`,
   list_directory: (i) => `Listing ${shortPath(i.path)}`,
@@ -507,6 +521,51 @@ export type AgentUsageDelta = {
   cachedInputTokens: number;
 };
 
+export type RequestFootprint = {
+  systemChars: number;
+  messageChars: number;
+  toolSchemaChars: number;
+  fixedTokens: number;
+};
+
+function schemaChars(value: unknown, seen = new WeakSet<object>()): number {
+  if (value == null) return 0;
+  if (typeof value === "string") return value.length;
+  if (typeof value === "number" || typeof value === "boolean") return String(value).length;
+  if (typeof value === "function") return 0;
+  if (Array.isArray(value)) return value.reduce((sum, item) => sum + schemaChars(item, seen), 2);
+  if (typeof value !== "object") return 0;
+  if (seen.has(value)) return 0;
+  seen.add(value);
+  const record = value as Record<string, unknown>;
+  // Zod 4 keeps the serializable schema definition under `_zod.def`; JSON Schema
+  // wrappers expose `jsonSchema`. Avoid methods and closures so this stays cheap.
+  const serializable =
+    (record.jsonSchema as unknown) ??
+    ((record._zod as { def?: unknown } | undefined)?.def as unknown) ??
+    record;
+  if (serializable !== value) return schemaChars(serializable, seen);
+  return Object.entries(record).reduce(
+    (sum, [key, item]) => sum + key.length + schemaChars(item, seen),
+    2,
+  );
+}
+
+export function estimateToolSchemaChars(tools: ToolSet | undefined): number {
+  return Object.entries(tools ?? {}).reduce((sum, [name, tool]) => {
+    const value = tool as { description?: string; inputSchema?: unknown };
+    return sum + name.length + (value.description?.length ?? 0) + schemaChars(value.inputSchema);
+  }, 0);
+}
+
+function estimateMessagesChars(messages: readonly ModelMessage[]): number {
+  try {
+    return JSON.stringify(messages).length;
+  } catch {
+    return messages.length * 128;
+  }
+}
+
 export type RunAgentOptions = {
   keys: ProviderKeys;
   modelId?: DynamicModelId;
@@ -519,6 +578,7 @@ export type RunAgentOptions = {
   toolContext: ToolContext;
   onStep?: (step: string | null) => void;
   onUsage?: (delta: AgentUsageDelta) => void;
+  onFootprint?: (footprint: RequestFootprint) => void;
   onCompact?: (info: { droppedCount: number; stages: CompactStages }) => void;
   /** Fired when a streaming OVER_CONTEXT error surfaces (after runAgentStream
    *  has returned, so the transport's synchronous retry can't see it). The
@@ -691,7 +751,12 @@ export async function runAgentStream(opts: RunAgentOptions & { mcpTools?: McpToo
   // is the only place a picker-disabled tool cannot slip through another path.
   // Built FIRST: the system prompt is composed from what survives here, and the
   // history conversion below needs it too - see there.
-  await refreshFileDefinitions(opts.toolContext.getWorkspaceRoot());
+  // The SESSION's root, not the turn's: skill and agent names land in tool
+  // descriptions, which are part of the cached prefix, so reading them from
+  // whichever project has focus re-priced the conversation on a focus change.
+  await refreshFileDefinitions(
+    opts.toolContext.pinSessionWorkspaceRoot(opts.toolContext.getWorkspaceRoot()),
+  );
   // Hooked before the history below is converted from it: a hook's note has to read the same on
   // every later step, or the cached prefix breaks at that message.
   const merged = chatMode
@@ -772,10 +837,12 @@ export async function runAgentStream(opts: RunAgentOptions & { mcpTools?: McpToo
   // half the window in case the system prompt is huge (a big TEDI.md).
   const fullContextLimit = getModelContextLimit(modelInfo.id);
   const systemTokenEstimate = Math.ceil(systemText.length / 4);
+  const toolSchemaChars = estimateToolSchemaChars(tools);
+  const toolSchemaTokenEstimate = Math.ceil(toolSchemaChars / 4);
   const ENV_AND_OUTPUT_RESERVE = 2000;
   const effectiveContextLimit = Math.max(
     Math.floor(fullContextLimit / 2),
-    fullContextLimit - systemTokenEstimate - ENV_AND_OUTPUT_RESERVE,
+    fullContextLimit - systemTokenEstimate - toolSchemaTokenEstimate - ENV_AND_OUTPUT_RESERVE,
   );
   const compact = compactModelMessagesDetailed(history, effectiveContextLimit);
   if (compact.compacted && (compact.stages.elided > 0 || compact.stages.dropped > 0)) {
@@ -828,6 +895,12 @@ export async function runAgentStream(opts: RunAgentOptions & { mcpTools?: McpToo
     }
   }
   const finalMessages = applyCacheBreakpoints(baseMessages, provider);
+  opts.onFootprint?.({
+    systemChars: systemText.length,
+    messageChars: estimateMessagesChars(finalMessages),
+    toolSchemaChars,
+    fixedTokens: systemTokenEstimate + toolSchemaTokenEstimate + ENV_AND_OUTPUT_RESERVE,
+  });
 
   let stepsSeen = 0;
   // Three stop predicates (any trip ends the loop):
@@ -906,6 +979,7 @@ export async function runAgentStream(opts: RunAgentOptions & { mcpTools?: McpToo
     model,
     messages: finalMessages,
     ...(coreTemperature !== undefined ? { temperature: coreTemperature } : {}),
+    ...anthropicOutputCap(provider, modelInfo.id),
     // Per-provider request options: ChatGPT's mandatory `store: false`, and
     // OpenAI's prompt-cache key + 24h retention. See `providerRequestOptions`.
     ...providerRequestOptions(
@@ -937,7 +1011,7 @@ export async function runAgentStream(opts: RunAgentOptions & { mcpTools?: McpToo
       const textOnly = TEXT_ONLY_TOOL_RESULTS.has(provider)
         ? stripToolResultMedia(stepMessages)
         : stepMessages;
-      const compacted = compactStepMessages(textOnly, provider);
+      const compacted = compactStepMessages(textOnly, provider, effectiveContextLimit);
       // Re-mark per step so the rolling BP3 has a tool tail to land on; at turn
       // start there is none, and the tail was re-sent uncached every step.
       const messages = applyStepCacheBreakpoints(compacted, provider);

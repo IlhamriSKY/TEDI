@@ -59,11 +59,23 @@ function session(over: Partial<Record<"webglEnabled" | "visible" | "attached", b
   } as unknown as Session;
 }
 
-/** Stand-in for a live addon so the dispose direction is observable. */
-function fakeAddon(disposed: { yes: boolean }) {
+/**
+ * Stand-in for a live addon so the dispose direction is observable. It carries
+ * the renderer's blink manager under the addon's real private field names, and
+ * records the order the two are disposed in.
+ */
+function fakeAddon(disposed: { yes: boolean; order?: string[] }) {
   return {
+    _renderer: {
+      _cursorBlinkStateManager: {
+        dispose() {
+          disposed.order?.push("blink");
+        },
+      },
+    },
     dispose() {
       disposed.yes = true;
+      disposed.order?.push("addon");
     },
   };
 }
@@ -84,6 +96,17 @@ assert(
   shouldUseWebgl(session({ attached: false })) === false,
   "a not-yet-attached pane (no term.element) vetoes, so an early sync cannot throw",
 );
+
+console.log("\na terminal whose element is out of the document waits for its attach");
+{
+  const s = session();
+  (s as unknown as { term: { element: { isConnected: boolean } } }).term.element = {
+    isConnected: false,
+  };
+  assert(shouldUseWebgl(s) === false, "detached element: no context yet");
+  (s as unknown as { term: { element: { isConnected: boolean } } }).term.element.isConnected = true;
+  assert(shouldUseWebgl(s) === true, "back in the document: it may take one");
+}
 
 console.log("\nany single veto is enough (no input can be overridden by the others)");
 for (const key of ["webglEnabled", "visible", "attached"] as const) {
@@ -122,6 +145,42 @@ console.log("\nsync HANDS BACK a hidden pane's context (not just declines a new 
   syncRendererForWallpaper(s);
   assert(!disposed.yes, "a still-visible pane keeps the context it already has");
   assert(s.webglAddon !== null, "and keeps the slot filled");
+}
+
+console.log("\ndisposing the addon also stops the blink timer its renderer leaks");
+{
+  // addon-webgl 0.19 never disposes `_cursorBlinkStateManager`, so its interval
+  // kept every disposed renderer of a focused terminal alive: one per tab switch.
+  const disposed = { yes: false, order: [] as string[] };
+  const s = session({ visible: false });
+  (s as { webglAddon: unknown }).webglAddon = fakeAddon(disposed);
+  disposeWebglRenderer(s);
+  assert(
+    disposed.order.join(",") === "addon,blink",
+    "the timer is stopped, and after the addon so nothing restarts it",
+  );
+}
+{
+  const { readFileSync } = await import("node:fs");
+  const read = (p: string) => readFileSync(new URL(`../../${p}`, import.meta.url), "utf8");
+  const webgl = read("src/modules/terminal/lib/webgl.ts");
+  assert(
+    (webgl.match(/\b(webgl|webglAddon)\.dispose\(\)/g) ?? []).length === 1 &&
+      /function disposeAddon\(webgl: WebglAddon\): void \{[\s\S]*?webgl\.dispose\(\);[\s\S]*?_cursorBlinkStateManager\?\.dispose\(\);/.test(
+        webgl,
+      ),
+    "no other path in webgl.ts disposes an addon without stopping the timer (context loss included)",
+  );
+  const bundle = read("node_modules/@xterm/addon-webgl/lib/addon-webgl.mjs");
+  assert(
+    bundle.includes("_cursorBlinkStateManager") && bundle.includes("_renderer"),
+    "the shipped addon still spells the private fields the way the workaround reads them",
+  );
+  const lifecycle = read("src/modules/terminal/lib/session-lifecycle.ts");
+  assert(
+    /disposeWebglRenderer\(s\);\s*s\.term\.dispose\(\);/.test(lifecycle),
+    "a closed terminal lets go of its addon before xterm disposes it the leaky way",
+  );
 }
 
 console.log("\ndispose is idempotent (a second hide must not throw)");

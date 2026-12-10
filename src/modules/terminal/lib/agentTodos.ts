@@ -250,7 +250,9 @@ export function useAgentTodos(cwd: string | undefined, enabled: boolean): AgentT
   const key = cwd && enabled ? normPath(cwd) : null;
   const todos = useTodoStore((s) => (key ? s.todos[key] : undefined));
   useEffect(() => {
-    if (cwd && enabled) void ensureAgentTodos(cwd);
+    // Not while hidden: a board in a background tab still re-renders on every
+    // agent status change, and each refresh re-reads a whole session log.
+    if (cwd && enabled && document.visibilityState === "visible") void ensureAgentTodos(cwd);
   });
   return todos ?? EMPTY;
 }

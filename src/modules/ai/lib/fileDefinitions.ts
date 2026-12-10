@@ -22,6 +22,9 @@ import { native } from "./native";
 import { checkReadableResolved } from "./security";
 
 const MAX_BYTES = 64 * 1024;
+/** `tedi` truncates generic results at this boundary, so a valid skill must fit too. */
+export const MAX_SKILL_MODEL_CHARS = 20_000;
+const SKILL_TRUNCATION_MARKER = "\n\n[skill truncated at 20,000 characters]";
 /** Names on the `tedi` tool's description, which is billed per step. The rest are one verb away. */
 const SKILLS_LISTED = 20;
 
@@ -44,7 +47,27 @@ export type Skill = {
   /** Its folder, for the files the body refers to. */
   dir: string;
   source: "project" | "user";
+  /** Lower-priority definitions hidden by this one. */
+  shadowed: number;
 };
+
+type CachedSkill = {
+  signature: string;
+  skill: Omit<Skill, "shadowed">;
+};
+
+const skillCache = new Map<string, CachedSkill>();
+
+function cacheKey(path: string): string {
+  const normalized = path.replace(/\\/g, "/");
+  return /^\/?[A-Z]:\//.test(normalized) ? normalized.toLowerCase() : normalized;
+}
+
+function boundedSkillBody(body: string): string {
+  if (body.length <= MAX_SKILL_MODEL_CHARS) return body;
+  const keep = Math.max(0, MAX_SKILL_MODEL_CHARS - SKILL_TRUNCATION_MARKER.length);
+  return `${body.slice(0, keep)}${SKILL_TRUNCATION_MARKER}`;
+}
 
 /** One agent file -> its definition, or null when it has no prompt. Pure, for the verify. */
 export function parseAgentFile(
@@ -103,13 +126,35 @@ async function readSkills(dir: string, source: "project" | "user"): Promise<Skil
   for (const e of entries) {
     if (e.kind !== "dir") continue;
     const folder = `${dir}/${e.name}`;
-    const text = await readGuarded(`${folder}/SKILL.md`);
-    if (text === null || text.length > MAX_BYTES) continue;
-    const { meta, body } = parseFrontmatter(text);
-    const name = commandNameFromFile(`${meta.name || e.name}.md`);
-    if (name && body) {
-      out.push({ name, description: meta.description ?? "", body, dir: folder, source });
+    const file = `${folder}/SKILL.md`;
+    const children = await native.readDir(folder).catch(() => []);
+    const entry = children.find((child) => child.kind !== "dir" && /^skill\.md$/i.test(child.name));
+    if (!entry || entry.size > MAX_BYTES) continue;
+    // Re-run the resolved-path guard even on a cache hit: a symlink can be retargeted
+    // without changing the directory entry that supplied the cache signature.
+    if (!(await checkReadableResolved(file)).ok) continue;
+    const key = cacheKey(file);
+    const signature = `${entry.mtime}:${entry.size}`;
+    let parsed = skillCache.get(key);
+    if (!parsed || parsed.signature !== signature) {
+      const read = await native.readFile(file).catch(() => null);
+      if (!read || read.kind !== "text" || read.content.length > MAX_BYTES) continue;
+      const { meta, body } = parseFrontmatter(read.content);
+      const name = commandNameFromFile(`${meta.name || e.name}.md`);
+      if (!name || !body) continue;
+      parsed = {
+        signature,
+        skill: {
+          name,
+          description: meta.description ?? "",
+          body: boundedSkillBody(body),
+          dir: folder,
+          source,
+        },
+      };
+      skillCache.set(key, parsed);
     }
+    out.push({ ...parsed.skill, shadowed: 0 });
   }
   return out;
 }
@@ -134,6 +179,17 @@ function firstOfEach<T>(lists: T[][], nameOf: (item: T) => string): T[] {
   });
 }
 
+/** Skills additionally report how many lower-priority definitions were hidden. */
+function firstSkills(lists: Skill[][]): Skill[] {
+  const byName = new Map<string, Skill>();
+  for (const skill of lists.flat()) {
+    const winner = byName.get(skill.name);
+    if (winner) winner.shadowed++;
+    else byName.set(skill.name, skill);
+  }
+  return [...byName.values()];
+}
+
 export async function loadSkills(workspaceRoot: string | null | undefined): Promise<Skill[]> {
   const root = clean(workspaceRoot);
   const h = await home();
@@ -142,7 +198,9 @@ export async function loadSkills(workspaceRoot: string | null | undefined): Prom
     root ? readSkills(`${root}/.claude/skills`, "project") : [],
     h ? readSkills(`${h}/.tedi/skills`, "user") : [],
   ]);
-  return firstOfEach(lists, (s) => s.name).sort((a, b) => a.name.localeCompare(b.name));
+  const liveDirs = new Set(lists.flat().map((skill) => cacheKey(`${skill.dir}/SKILL.md`)));
+  for (const key of skillCache.keys()) if (!liveDirs.has(key)) skillCache.delete(key);
+  return firstSkills(lists).sort((a, b) => a.name.localeCompare(b.name));
 }
 
 let agentsNow: SubagentDef[] = [];
@@ -181,10 +239,21 @@ export async function refreshFileDefinitions(workspaceRoot: string | null | unde
 export async function skillCapability(name: string | null, root: string | null): Promise<unknown> {
   const skills = await loadSkills(root);
   if (!name)
-    return skills.map(({ name: n, description, source }) => ({ name: n, description, source }));
+    return skills.map(({ name: n, description, source, shadowed }) => ({
+      name: n,
+      description,
+      source,
+      shadowed,
+    }));
   const found = skills.find((s) => s.name === name);
   if (!found) {
     throw new Error(`No skill "${name}". Have: ${skills.map((s) => s.name).join(", ") || "none"}.`);
   }
-  return { name: found.name, dir: found.dir, body: found.body };
+  return {
+    name: found.name,
+    dir: found.dir,
+    source: found.source,
+    shadowed: found.shadowed,
+    body: found.body,
+  };
 }

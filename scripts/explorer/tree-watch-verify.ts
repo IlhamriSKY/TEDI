@@ -145,8 +145,16 @@ console.log("4. useFileTree refreshes only what it has loaded");
     "a rescan re-reads every loaded directory",
   );
   assert(
-    /document\.visibilityState !== "visible" \|\| !document\.hasFocus\(\)\) return;/.test(src),
-    "a backgrounded window takes the refresh when it returns, via the poll",
+    /document\.visibilityState !== "visible" \|\| !document\.hasFocus\(\)\) \{\s*missedRef\.current = merge\(missedRef\.current, change\);\s*return;/.test(
+      src,
+    ),
+    "a backgrounded window keeps what moved and re-reads only that when it returns",
+  );
+  assert(
+    /if \(!watching\) return refreshAllLoadedRef\.current\(\);\s*const change = missedRef\.current;\s*missedRef\.current = null;\s*if \(change\) applyChange\(change\);/.test(
+      src,
+    ),
+    "a return with no watcher still re-reads everything, and with one only what it missed",
   );
   assert(
     /watching \? SAFETY_REFRESH_MS : AUTO_REFRESH_MS/.test(src),

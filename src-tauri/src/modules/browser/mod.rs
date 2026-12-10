@@ -357,6 +357,52 @@ pub async fn browser_zoom(
     native::zoom(app, pane_id, factor).await
 }
 
+/// Every DevTools Protocol method the browser extension sends, and no others.
+///
+/// `Runtime.evaluate` is already arbitrary script in the page, so this is not a
+/// sandbox. It is a statement of what the command is FOR: it used to forward
+/// any method, which put the browser-wide domains within reach of whoever
+/// holds the `invoke:browser_cdp` permission, `Network.getAllCookies` for every
+/// site the profile is signed in to and `Storage`, `Browser` and `Target`
+/// beside it. Same rule as the main window's list in `mcp_devtools.rs`.
+///
+/// An extension release that needs a new method needs it added here first.
+const CDP_ALLOWED: &[&str] = &[
+    "Accessibility.enable",
+    "Accessibility.getFullAXTree",
+    "Browser.getWindowForTarget",
+    "DOM.getBoxModel",
+    "DOM.scrollIntoViewIfNeeded",
+    "Emulation.clearDeviceMetricsOverride",
+    "Emulation.setDeviceMetricsOverride",
+    "Input.dispatchKeyEvent",
+    "Input.dispatchMouseEvent",
+    "Input.insertText",
+    "Page.addScriptToEvaluateOnNewDocument",
+    "Page.captureScreenshot",
+    "Page.enable",
+    "Page.getNavigationHistory",
+    "Page.navigateToHistoryEntry",
+    "Page.reload",
+    "Page.stopLoading",
+    "Runtime.evaluate",
+    "Target.attachToTarget",
+    "Target.detachFromTarget",
+    "Target.getTargets",
+];
+
+/// A call may name a session (another target of the same browser, reached with
+/// `Target.attachToTarget`) for one thing only: evaluating in it.
+fn check_cdp(method: &str, session: Option<&str>) -> Result<(), String> {
+    if !CDP_ALLOWED.contains(&method) {
+        return Err(format!("browser: CDP method `{method}` is not allowed"));
+    }
+    if session.is_some() && method != "Runtime.evaluate" {
+        return Err(format!("browser: `{method}` cannot target a session"));
+    }
+    Ok(())
+}
+
 /// One DevTools Protocol call against a pane. See `cdp.rs` for why this is the
 /// whole agent surface rather than a command per verb.
 #[tauri::command]
@@ -368,6 +414,7 @@ pub async fn browser_cdp(
     session: Option<String>,
 ) -> Result<String, String> {
     check_id(&pane_id)?;
+    check_cdp(&method, session.as_deref())?;
     native::cdp(app, pane_id, method, params.unwrap_or_default(), session).await
 }
 
@@ -434,6 +481,36 @@ pub async fn browser_blocker(
 pub async fn browser_blocked_count(app: tauri::AppHandle, pane_id: String) -> Result<u32, String> {
     check_id(&pane_id)?;
     native::blocked_count(app, pane_id).await
+}
+
+#[cfg(test)]
+mod cdp_allowlist_tests {
+    use super::check_cdp;
+
+    /// The list is the extension's own calls. Anything browser-wide stays out,
+    /// and a session is only ever a place to evaluate in.
+    #[test]
+    fn only_the_extensions_own_methods_pass() {
+        for method in ["Runtime.evaluate", "Page.reload", "Target.attachToTarget"] {
+            assert!(check_cdp(method, None).is_ok(), "{method} is one it sends");
+        }
+        for method in [
+            "Network.getAllCookies",
+            "Storage.getCookies",
+            "Browser.setDownloadBehavior",
+            "Target.createTarget",
+            "IO.read",
+            "runtime.evaluate",
+            "",
+        ] {
+            assert!(check_cdp(method, None).is_err(), "{method} must be refused");
+        }
+        assert!(check_cdp("Runtime.evaluate", Some("S1")).is_ok());
+        assert!(
+            check_cdp("Page.captureScreenshot", Some("S1")).is_err(),
+            "a session is for evaluating only"
+        );
+    }
 }
 
 #[cfg(test)]

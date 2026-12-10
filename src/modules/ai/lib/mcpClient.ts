@@ -26,8 +26,8 @@ const MCP_CALL_TIMEOUT_MS = 10 * 60 * 1000;
  * deliberately tight - a server that cannot list its tools in a few seconds is
  * one whose tools this turn can do without.
  */
-const LIST_TOOLS_BUDGET_MS = 15_000;
-const LIST_TOOLS_PAGE_TIMEOUT_MS = 5_000;
+const LIST_TOOLS_BUDGET_MS = 8_000;
+const LIST_TOOLS_PAGE_TIMEOUT_MS = 3_000;
 
 /**
  * Lightweight MCP client wrapper. Each instance manages one stdio connection to
@@ -87,6 +87,23 @@ export class McpClient {
   /** Connect to the MCP server: in-memory for the built-in one, Streamable HTTP
    *  for a URL, stdio for the rest. Everything after this point is identical -
    *  same handshake, same `listTools`, same reconnect-on-close. */
+  private async connectWithTimeout(transport: Parameters<Client["connect"]>[0]): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        this.client.connect(transport, { timeout: CONNECT_TIMEOUT_MS }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`MCP handshake timed out after ${CONNECT_TIMEOUT_MS}ms`)),
+            CONNECT_TIMEOUT_MS,
+          );
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async connect(): Promise<void> {
     if (this._connected) return;
 
@@ -111,7 +128,7 @@ export class McpClient {
       // Bounded handshake. The SDK default is 60s, so a server that spawns but
       // never answers added a minute before the first token of EVERY turn.
       try {
-        await this.client.connect(transport, { timeout: CONNECT_TIMEOUT_MS });
+        await this.connectWithTimeout(transport);
       } catch (e) {
         // The server wants a sign-in and the browser is open on it: wait for the
         // redirect, trade the code for tokens, then start over on a fresh client
@@ -121,7 +138,7 @@ export class McpClient {
         await (transport as StreamableHTTPClientTransport).finishAuth(code);
         this.client = this.newClient();
         transport = await this.httpTransport(headers, oauth);
-        await this.client.connect(transport, { timeout: CONNECT_TIMEOUT_MS });
+        await this.connectWithTimeout(transport);
       }
 
       // Fetch server info (optional) and tools.
@@ -306,9 +323,8 @@ const clientKey = (name: string, cwd?: string, variant?: string): string =>
 const configFingerprint = (c: McpServerConfig): string =>
   JSON.stringify([c.command, c.args, c.env ?? {}, c.url ?? "", c.authRev ?? 0]);
 
-/** Handshake budget for a spawned server (see `McpClient.connect`). Matches
- *  `validateMcpServer`'s allowance for an `npx -y` / `uvx` first run. */
-const CONNECT_TIMEOUT_MS = 30_000;
+/** Agent turns fail fast; Settings validation keeps its separate 30s allowance. */
+const CONNECT_TIMEOUT_MS = 12_000;
 /** A server that failed to start is not re-spawned on every turn for this long. */
 const FAILURE_BACKOFF_MS = 120_000;
 const failedUntil = new Map<string, number>();

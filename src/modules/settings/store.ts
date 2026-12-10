@@ -201,7 +201,6 @@ export type Preferences = {
    *  can be inspected and downloaded as JSON from the chat. Off = no capture. */
   debugEnabled: boolean;
   autostart: boolean;
-  restoreWindowState: boolean;
   autocompleteEnabled: boolean;
   autocompleteProvider: AutocompleteProviderId;
   autocompleteModelId: string;
@@ -491,7 +490,6 @@ const KEY_CHAT_MODE = "chatMode";
 const KEY_DISABLED_TOOLS = "disabledTools";
 const KEY_DEBUG_ENABLED = "debugEnabled";
 const KEY_AUTOSTART = "autostart";
-const KEY_RESTORE_WINDOW = "restoreWindowState";
 const KEY_AUTOCOMPLETE_ENABLED = "autocompleteEnabled";
 const KEY_AUTOCOMPLETE_PROVIDER = "autocompleteProvider";
 const KEY_AUTOCOMPLETE_MODEL = "autocompleteModelId";
@@ -646,7 +644,6 @@ export const DEFAULT_PREFERENCES: Preferences = {
   disabledTools: [],
   debugEnabled: false,
   autostart: false,
-  restoreWindowState: true,
   autocompleteEnabled: false,
   autocompleteProvider: "cerebras",
   autocompleteModelId: DEFAULT_AUTOCOMPLETE_MODEL.cerebras,
@@ -775,7 +772,6 @@ export async function loadPreferences(): Promise<Preferences> {
     ),
     debugEnabled: get<boolean>(KEY_DEBUG_ENABLED) ?? DEFAULT_PREFERENCES.debugEnabled,
     autostart: get<boolean>(KEY_AUTOSTART) ?? DEFAULT_PREFERENCES.autostart,
-    restoreWindowState: get<boolean>(KEY_RESTORE_WINDOW) ?? DEFAULT_PREFERENCES.restoreWindowState,
     autocompleteEnabled:
       get<boolean>(KEY_AUTOCOMPLETE_ENABLED) ?? DEFAULT_PREFERENCES.autocompleteEnabled,
     autocompleteProvider: normalizeAutocompleteProvider(get<string>(KEY_AUTOCOMPLETE_PROVIDER)),
@@ -1095,10 +1091,6 @@ export async function setDebugEnabled(value: boolean): Promise<void> {
 
 export async function setAutostart(value: boolean): Promise<void> {
   await writePref(KEY_AUTOSTART, value);
-}
-
-export async function setRestoreWindowState(value: boolean): Promise<void> {
-  await writePref(KEY_RESTORE_WINDOW, value);
 }
 
 export async function setAutocompleteEnabled(value: boolean): Promise<void> {
@@ -1522,6 +1514,14 @@ const ALLOWED_VALUES: Partial<Record<PrefKey, readonly string[]>> = {
  * `Authorization: Bearer <key>` plus the whole conversation. `terminalEnvPath`
  * is prepended to the PATH of every shell TEDI spawns.
  *
+ * `formatters` names a program: an `external` entry is spawned by
+ * `fmt_run_external` on the next save or Format Document, both of which an
+ * agent can trigger, so writing it was a way to run anything with no approval
+ * card. `customInstructions` is appended to the system prompt of every later
+ * chat and sub-agent, so one write would outlive the conversation that made
+ * it. The two sound keys take a URL through this path (the setters only take
+ * a data URL), which the window then fetches whenever a notification fires.
+ *
  * These stay editable in the Settings UI - a human clicking the toggle is the
  * point. This blocks only the by-name write path a driving agent reaches.
  */
@@ -1534,6 +1534,10 @@ const AGENT_DENIED_PREFS = new Set<PrefKey>([
   "openaiCompatibleBaseURL",
   "openaiCompatibleInstances",
   "terminalEnvPath",
+  "formatters",
+  "customInstructions",
+  "aiBlockingSound",
+  "aiCompletionSound",
 ]);
 
 export async function _writePreference(key: string, value: unknown): Promise<void> {
@@ -1681,7 +1685,6 @@ export async function onPreferencesChange(
     disabledTools: KEY_DISABLED_TOOLS,
     debugEnabled: KEY_DEBUG_ENABLED,
     autostart: KEY_AUTOSTART,
-    restoreWindowState: KEY_RESTORE_WINDOW,
     autocompleteEnabled: KEY_AUTOCOMPLETE_ENABLED,
     autocompleteProvider: KEY_AUTOCOMPLETE_PROVIDER,
     autocompleteModelId: KEY_AUTOCOMPLETE_MODEL,

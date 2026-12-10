@@ -12,7 +12,9 @@ import {
   setAppOpacity,
   setCustomTheme,
   setCustomThemeEnabled,
+  setTheme,
   setUserThemePresets,
+  type ThemePref,
 } from "@/modules/settings/store";
 import { previewAppOpacity } from "@/modules/settings/appOpacity";
 import {
@@ -29,6 +31,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useTheme } from "@/modules/theme";
 import { SectionHeader } from "../components/SectionHeader";
 import { SettingRow } from "../components/SettingRow";
+import { SettingSelect } from "../components/SettingSelect";
 import { ColorSwatch } from "./theme/ColorPicker";
 import { CompactSliderRow } from "./theme/Sliders";
 import { COLOR_FIELDS, GROUPS, type Group } from "./theme/colorFields";
@@ -45,7 +48,14 @@ type ReadResult = FsReadResult;
 // fully solid, so the image is clearly visible without manual fiddling.
 const WALLPAPER_REVEAL_OPACITY = 0.5;
 
+const APPEARANCES: { value: ThemePref; label: string }[] = [
+  { value: "system", label: "System" },
+  { value: "light", label: "Light" },
+  { value: "dark", label: "Dark" },
+];
+
 export function ThemeSection() {
+  const appearance = usePreferencesStore((s) => s.theme);
   const enabled = usePreferencesStore((s) => s.customThemeEnabled);
   const theme = usePreferencesStore((s) => s.customTheme);
   const userPresets = usePreferencesStore((s) => s.userThemePresets);
@@ -195,7 +205,7 @@ export function ThemeSection() {
           ).toFixed(0)} MB limit.`,
         );
       } else {
-        setBgError("Selected file isn't a recognised image.");
+        setBgError("Selected file isn't a recognized image.");
       }
     } catch (e) {
       setBgError(e instanceof Error ? e.message : String(e));
@@ -289,8 +299,22 @@ export function ThemeSection() {
     <div className="flex flex-col gap-4">
       <SectionHeader
         title="Theme"
-        description="Customise every color and add a background image."
+        description="Light or dark, every color, and a background image."
       />
+
+      {/* The header button only flips between light and dark, so this is the
+          one place "follow the system" can be chosen again after it was left. */}
+      <SettingRow
+        title="Appearance"
+        description="Follow the system, or stay light or dark. The theme button in the header switches between the last two."
+      >
+        <SettingSelect
+          label="Appearance"
+          value={appearance}
+          options={APPEARANCES}
+          onChange={(v) => void setTheme(v)}
+        />
+      </SettingRow>
 
       <SettingRow
         title="Enable custom theme"
@@ -299,7 +323,12 @@ export function ThemeSection() {
         <Switch checked={enabled} onCheckedChange={(v) => void setCustomThemeEnabled(v)} />
       </SettingRow>
 
-      <SettingsAccordion title="Presets" summary={theme.name} defaultOpen>
+      <SettingsAccordion
+        title="Presets"
+        description="Start from a built-in palette, or save your own."
+        summary={theme.name}
+        defaultOpen
+      >
         <div className="flex flex-col gap-2">
           <div className="flex items-center justify-end gap-2">
             <div className="flex items-center gap-1">
@@ -436,7 +465,11 @@ export function ThemeSection() {
         </div>
       </SettingsAccordion>
 
-      <SettingsAccordion title="Colors" summary={editMode === "dark" ? "Dark" : "Light"}>
+      <SettingsAccordion
+        title="Colors"
+        description="Every color of the light and the dark palette."
+        summary={editMode === "dark" ? "Dark" : "Light"}
+      >
         <div className="flex flex-col gap-2">
           <div className="flex items-center justify-end">
             <div className="bg-muted/40 inline-flex h-7 items-center p-0.5 text-[11px]">
@@ -494,11 +527,17 @@ export function ThemeSection() {
         </div>
       </SettingsAccordion>
 
-      <SettingsAccordion title="Terminal">
+      <SettingsAccordion
+        title="Terminal"
+        description="Give the terminal a palette of its own, apart from the app's."
+      >
         <TerminalThemePanel />
       </SettingsAccordion>
 
-      <SettingsAccordion title="Background &amp; wallpaper">
+      <SettingsAccordion
+        title="Background and wallpaper"
+        description="Window opacity, and an image or video behind the app."
+      >
         <div className="flex flex-col gap-2">
           {/* One opacity control for the whole app. 0% = fully see-through
            *  (reveals the image below, or the desktop when none is set),
@@ -681,7 +720,10 @@ export function ThemeSection() {
         </div>
       </SettingsAccordion>
 
-      <SettingsAccordion title="Import / Export">
+      <SettingsAccordion
+        title="Import and export"
+        description="Share a theme as a .tedi file, or load one."
+      >
         <div className="flex flex-col gap-2">
           <SettingRow
             title=".tedi theme file"

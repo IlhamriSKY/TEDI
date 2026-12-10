@@ -221,6 +221,12 @@ for (const key of [
   "openaiCompatibleBaseURL",
   "openaiCompatibleInstances",
   "terminalEnvPath",
+  // An external formatter is a program TEDI spawns on save.
+  "formatters",
+  // Appended to every later system prompt.
+  "customInstructions",
+  "aiBlockingSound",
+  "aiCompletionSound",
 ]) {
   if (!denied.includes(`"${key}"`)) {
     fail(`${key} is agent-writable - it decides what the agent may do, or where its keys go`);

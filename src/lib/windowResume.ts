@@ -38,10 +38,20 @@ export function coalesceResume(refresh: () => void, windowMs = 400): () => void 
  * `enabled: false` to stay mounted but idle (a collapsed panel, a tree with no
  * root yet). Anything a caller needs on mount, or on its own events, belongs in
  * that caller's own effect.
+ *
+ * `onResume` replaces `refresh` for the return to the window only, for a caller
+ * that knows whether anything can have moved while it was away.
  */
-export function useVisibilityPoll(refresh: () => void, intervalMs: number, enabled = true): void {
+export function useVisibilityPoll(
+  refresh: () => void,
+  intervalMs: number,
+  enabled = true,
+  onResume?: () => void,
+): void {
   const latest = useRef(refresh);
   latest.current = refresh;
+  const latestResume = useRef(onResume);
+  latestResume.current = onResume;
 
   useEffect(() => {
     if (!enabled) return;
@@ -58,7 +68,7 @@ export function useVisibilityPoll(refresh: () => void, intervalMs: number, enabl
         intervalId = null;
       }
     };
-    const refreshOnResume = coalesceResume(() => latest.current());
+    const refreshOnResume = coalesceResume(() => (latestResume.current ?? latest.current)());
     const onVisibility = () => {
       if (document.visibilityState === "visible") {
         refreshOnResume();

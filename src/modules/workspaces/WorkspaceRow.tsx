@@ -474,7 +474,7 @@ export function SortableWorkspaceRow({
               disabled={!hasRows}
               className={cn(
                 "flex size-4 shrink-0 items-center justify-center opacity-60 transition-colors",
-                hasRows ? "hover:bg-foreground/10 hover:opacity-100" : "invisible",
+                hasRows ? "hover:opacity-100" : "invisible",
               )}
             >
               {/* One chevron that rotates, not two that swap: a ternary between two

@@ -72,7 +72,9 @@ export function ContextIndicator({ messages }: { messages: UIMessage[] }) {
   // Prompt-cache hit ratio (provider-reported). The one number that proves
   // caching is working; 0% on cache-less providers (Groq/Cerebras/LM Studio).
   const usage = useChatStore((s) => s.agentMeta.usage);
-  const used = useMemo(() => estimateTokens(messages), [messages]);
+  const runMetrics = useChatStore((s) => s.agentMeta.runMetrics);
+  const messageTokens = useMemo(() => estimateTokens(messages), [messages]);
+  const used = messageTokens + (runMetrics?.fixedTokens ?? 0);
   const max = getModelContextLimit(modelId);
   const modelLabel = useMemo(() => {
     try {
@@ -101,6 +103,30 @@ export function ContextIndicator({ messages }: { messages: UIMessage[] }) {
               <span>Context window</span>
               <span className="text-foreground font-mono">{formatTokens(max)}</span>
             </div>
+            {runMetrics ? (
+              <>
+                <div className="text-muted-foreground mt-1 flex items-center justify-between">
+                  <span>Messages / fixed</span>
+                  <span className="text-foreground font-mono">
+                    {formatTokens(messageTokens)} / {formatTokens(runMetrics.fixedTokens)}
+                  </span>
+                </div>
+                <div className="text-muted-foreground flex items-center justify-between">
+                  <span>Prompt / tools</span>
+                  <span className="text-foreground font-mono">
+                    {formatTokens(runMetrics.systemChars)}c /{" "}
+                    {formatTokens(runMetrics.toolSchemaChars)}c
+                  </span>
+                </div>
+                <div className="text-muted-foreground flex items-center justify-between">
+                  <span>Preflight / total / retries</span>
+                  <span className="text-foreground font-mono">
+                    {runMetrics.preflightMs}ms / {runMetrics.totalMs ?? "..."}ms /{" "}
+                    {runMetrics.retryCount}
+                  </span>
+                </div>
+              </>
+            ) : null}
             <LastCompactLine />
             {usage.input > 0 ? (
               <div className="text-muted-foreground flex items-center justify-between">
@@ -118,7 +144,8 @@ export function ContextIndicator({ messages }: { messages: UIMessage[] }) {
           </ContextContentBody>
           <ContextContentFooter>
             <span className="text-muted-foreground text-[10px] italic">
-              Estimate is based on visible chat content and tool payloads.
+              Conservative estimate includes visible messages, system prompt, tool schemas and
+              output reserve.
             </span>
           </ContextContentFooter>
         </ContextContent>

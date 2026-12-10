@@ -222,5 +222,62 @@ assert(
   "under budget, reasoning is left alone",
 );
 
+console.log("\n[cache] a strongly cached provider with window to spare is left alone for longer");
+{
+  // ~100K tokens: past the flat 80K budget, far inside a 400K window.
+  const big = buildHistory(50, 8000);
+  const untouched = (out: ModelMessage[]) => chars(out) === chars(big);
+  assert(!untouched(compactStepMessages(big)), "no provider: the flat budget compacts it");
+  assert(
+    !untouched(compactStepMessages(big, "anthropic")),
+    "anthropic with no window given: the flat budget still applies",
+  );
+  assert(
+    untouched(compactStepMessages(big, "anthropic", 400_000)),
+    "anthropic at 400K: nothing is elided, so the cached prefix holds",
+  );
+  assert(untouched(compactStepMessages(big, "openai", 400_000)), "openai at 400K: the same");
+  assert(
+    !untouched(compactStepMessages(big, "deepseek", 400_000)),
+    "a weakly cached gateway keeps the flat budget",
+  );
+  // ~220K tokens: over three quarters of the 200K cap, so even a 1M window compacts.
+  const huge = buildHistory(110, 8000);
+  assert(
+    chars(compactStepMessages(huge, "anthropic", 1_000_000)) < chars(huge),
+    "past the cap it is compacted whatever the window",
+  );
+}
+
+console.log("\n[media] an image result is charged as an image, not as its base64");
+{
+  const shot: ModelMessage[] = [
+    { role: "user", content: "look" },
+    {
+      role: "assistant",
+      content: [{ type: "tool-call", toolCallId: "s", toolName: "tedi", input: { verb: "shot" } }],
+    } as ModelMessage,
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "s",
+          toolName: "tedi",
+          output: {
+            type: "content",
+            value: [{ type: "media", data: "A".repeat(400_000), mediaType: "image/png" }],
+          },
+        },
+      ],
+    } as ModelMessage,
+  ];
+  // 400K chars of base64 read as 100K tokens, over the budget on its own.
+  assert(
+    chars(compactStepMessages(shot)) === chars(shot),
+    "one screenshot no longer trips compaction by itself",
+  );
+}
+
 if (failed > 0) throw new Error(`${failed} check(s) FAILED`);
 console.log("\nALL PASS");

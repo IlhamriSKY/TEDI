@@ -107,6 +107,19 @@ console.log("\n[tedi] a rule names a verb, never the whole app");
     tool: "tedi",
     match: "sh git status",
   });
+  // A rule names the verb, not the action: one made for `sftp list` would
+  // approve every later upload and delete, so these verbs get no rule at all.
+  for (const [v, args] of [
+    ["sftp", { action: "list", host: "h", remote: "/" }],
+    ["schedule", { action: "create", command: "echo hi" }],
+  ] as const) {
+    check(`${v} never offers a rule`, suggestRule("tedi", verb(v, args)), null);
+    check(
+      `and an old ${v} rule approves nothing`,
+      ruleAllows({ tool: "tedi", match: v }, "tedi", verb(v, args)),
+      false,
+    );
+  }
   check(
     "a chained sh offers nothing",
     suggestRule("tedi", verb("sh", { command: "ls; rm x" })),

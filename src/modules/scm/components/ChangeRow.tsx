@@ -6,26 +6,59 @@ import { cn } from "@/lib/utils";
 import type { GitChange } from "../types";
 import { STATUS_LETTER, STATUS_TONE } from "../statusMeta";
 import { CornerUpLeft } from "lucide-react";
+import { memo } from "react";
 
 type RowProps = {
   change: GitChange;
   /** Omitted for a read-only listing: the row then renders as plain text with
    *  no diff click target. A click opens the diff as a PREVIEW tab the next
    *  click replaces; a double-click (`pin`) keeps it open, as in VS Code. */
-  onClickDiff?: (pin?: boolean) => void;
-  onDiscard?: () => void;
+  onClickDiff?: (change: GitChange, pin?: boolean) => void;
+  onDiscard?: (change: GitChange) => void;
   /**
    * Checked means staged. The index IS the selection - there is no second
    * client-side set to keep in sync with it, and it survives a refresh, a
    * restart, and changes made from a terminal. Checking a conflicted row runs
    * the same `git add`, which is how a resolved conflict is marked resolved.
    */
-  onToggleStage?: (staged: boolean) => void;
+  onSetStaged?: (changes: GitChange[], staged: boolean) => void;
   /** Disables the checkbox while an operation on this row is in flight. */
   busy?: boolean;
 };
 
-export function ChangeRow({ change, onClickDiff, onDiscard, onToggleStage, busy }: RowProps) {
+/**
+ * Compared by what the row DRAWS, not by object identity: every refresh hands
+ * the list fresh `GitChange` objects, so an identity check re-rendered all of
+ * them (up to 2,000, each a checkbox, a tooltip and a button) whenever one
+ * file's line count moved. The handlers take the change as an argument for the
+ * same reason: a closure per row would be new every time.
+ */
+function sameRow(a: RowProps, b: RowProps): boolean {
+  const x = a.change;
+  const y = b.change;
+  return (
+    a.busy === b.busy &&
+    a.onClickDiff === b.onClickDiff &&
+    a.onDiscard === b.onDiscard &&
+    a.onSetStaged === b.onSetStaged &&
+    x.path === y.path &&
+    x.relative === y.relative &&
+    x.status === y.status &&
+    x.oldRelative === y.oldRelative &&
+    x.staged === y.staged &&
+    x.added === y.added &&
+    x.removed === y.removed &&
+    x.binary === y.binary
+  );
+}
+
+export const ChangeRow = memo(function ChangeRow({
+  change,
+  onClickDiff,
+  onDiscard,
+  onSetStaged,
+  busy,
+}: RowProps) {
   const name = basename(change.relative);
   const dir = dirname(change.relative);
   // pr-4 keeps the diff-stats / discard indicators clear of the Radix
@@ -42,25 +75,28 @@ export function ChangeRow({ change, onClickDiff, onDiscard, onToggleStage, busy 
     <li className="contents">
       <div
         className={cn(
-          "group hover:bg-accent/40 flex min-h-7 items-center gap-1.5 py-1 pr-4 pl-2",
+          // `content-visibility`: a row scrolled out of view costs no layout
+          // and no paint, which is what keeps a list of hundreds of changes
+          // from being laid out in full on every refresh. 28px is `min-h-7`.
+          "group hover:bg-accent/40 flex min-h-7 items-center gap-1.5 py-1 pr-4 pl-2 [contain-intrinsic-size:auto_28px] [content-visibility:auto]",
           onClickDiff && "cursor-pointer",
         )}
         role={onClickDiff ? "button" : undefined}
         tabIndex={onClickDiff ? 0 : undefined}
-        onClick={() => onClickDiff?.()}
+        onClick={() => onClickDiff?.(change)}
         // The checkbox and the discard button are both `<button>`s, and a quick
         // double toggle of the checkbox must not also pin a diff open.
         onDoubleClick={(e) => {
-          if (!(e.target as HTMLElement).closest("button")) onClickDiff?.(true);
+          if (!(e.target as HTMLElement).closest("button")) onClickDiff?.(change, true);
         }}
         onKeyDown={(e) => {
           if (onClickDiff && (e.key === "Enter" || e.key === " ")) {
             e.preventDefault();
-            onClickDiff();
+            onClickDiff(change);
           }
         }}
       >
-        {onToggleStage ? (
+        {onSetStaged ? (
           <span
             className="flex shrink-0 items-center"
             // The row opens a diff on click; the checkbox must not.
@@ -70,7 +106,7 @@ export function ChangeRow({ change, onClickDiff, onDiscard, onToggleStage, busy 
             <Checkbox
               checked={change.staged}
               disabled={busy}
-              onCheckedChange={(v) => onToggleStage(v === true)}
+              onCheckedChange={(v) => onSetStaged([change], v === true)}
               aria-label={`${change.staged ? "Unstage" : "Stage"} ${change.relative}`}
             />
           </span>
@@ -110,7 +146,7 @@ export function ChangeRow({ change, onClickDiff, onDiscard, onToggleStage, busy 
                 className="text-muted-foreground hover:text-destructive size-5"
                 onClick={(e) => {
                   e.stopPropagation();
-                  onDiscard();
+                  onDiscard(change);
                 }}
                 aria-label={`Discard changes to ${change.relative}`}
               >
@@ -122,7 +158,7 @@ export function ChangeRow({ change, onClickDiff, onDiscard, onToggleStage, busy 
       </div>
     </li>
   );
-}
+}, sameRow);
 
 // Compact `+N -M` chip after the file name. Hidden on hover so the discard
 // button has room. Binary entries show "bin"; rows with no stats render nothing.

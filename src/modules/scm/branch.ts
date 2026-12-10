@@ -88,12 +88,16 @@ function setBranch(key: string, branch: string | null) {
  * re-run a Map lookup, and piggybacking on the renders the panel already does
  * is what lets a visible row pick up a branch switch without this module owning
  * a timer that would poll git in the background forever.
+ *
+ * Those renders do not stop when the window is hidden: an agent working in a
+ * pane keeps flipping its row's state, so without the visibility check every
+ * distinct folder cost two git processes per TTL for a label nobody could see.
  */
 export function useGitBranch(cwd: string | undefined, sessionId?: number): string | null {
   const key = cwd ? keyFor(cwd, sessionId) : null;
   const branch = useBranchStore((s) => (key ? (s.branches[key] ?? null) : null));
   useEffect(() => {
-    if (cwd) void ensureBranch(cwd, sessionId);
+    if (cwd && document.visibilityState === "visible") void ensureBranch(cwd, sessionId);
   });
   return branch;
 }

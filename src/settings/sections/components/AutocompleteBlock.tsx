@@ -242,7 +242,8 @@ export function AutocompleteBlock({ keys }: { keys: KeysMap }) {
       {enabled && provider === "openai-compatible" ? (
         <div className="text-muted-foreground/80 text-[10.5px] sm:pl-[calc(6rem+1.5rem+0.75rem)]">
           Using <span className="font-mono">{openaiCompatibleBaseURL || "no endpoint set"}</span>
-          {oacIsLocal ? " - local server, no key needed." : "."} Change it under Models.
+          {oacIsLocal ? " - local server, no key needed." : "."} Change it under OpenAI Compatible
+          endpoints below.
         </div>
       ) : null}
     </>

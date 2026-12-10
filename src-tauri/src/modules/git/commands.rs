@@ -18,8 +18,69 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// The real `git.exe` behind Git for Windows' launcher, when that launcher is
+/// the `git` on PATH.
+///
+/// `cmd\git.exe` is a wrapper whose whole job is to start `mingw64\bin\git.exe`,
+/// so every call is two processes. Measured on git 2.46 over 15 runs each: a
+/// bare `--version` 80 ms through the launcher against 44 ms direct, a status
+/// of a 930-file repository 105 against 64. The polled reads are nothing but
+/// such calls, so the launcher was over a third of their cost.
+///
+/// Run directly, git still sets itself up: with a PATH holding only System32 it
+/// found the same `sh`, `ssh` and `gpg` and read the same system and user
+/// config. The one difference seen is `MSYS=disable_pcon`, which the launcher
+/// sets and which only concerns a console program. Hence [`git`] for reads and
+/// [`git_launcher`] for everything that writes, runs a hook or reaches a remote.
+///
+/// Resolved once: PATH does not change under a running process. Any other
+/// layout (a scoop shim, a portable build, another vendor) returns `None` and
+/// the caller runs `git` by name exactly as before.
+#[cfg(windows)]
+fn direct_git() -> Option<&'static Path> {
+    static REAL: OnceLock<Option<PathBuf>> = OnceLock::new();
+    REAL.get_or_init(|| {
+        let launcher = std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|dir| dir.join("git.exe"))
+            .find(|p| p.is_file())?;
+        real_git_behind(&launcher)
+    })
+    .as_deref()
+}
+
+/// `<root>\<arch>\bin\git.exe` for a launcher at `<root>\cmd\git.exe`. The
+/// native ARM64 build comes first because an ARM64 install can carry both.
+#[cfg(windows)]
+fn real_git_behind(launcher: &Path) -> Option<PathBuf> {
+    let cmd_dir = launcher.parent()?;
+    if !cmd_dir.file_name()?.eq_ignore_ascii_case("cmd") {
+        return None;
+    }
+    let root = cmd_dir.parent()?;
+    ["clangarm64", "mingw64", "mingw32"]
+        .iter()
+        .map(|arch| root.join(arch).join("bin").join("git.exe"))
+        .find(|p| p.is_file())
+}
+
+/// `git` for a command that only READS the repository: status, diff, log,
+/// blame, ref listings. See [`direct_git`] for why this is not `git_launcher`.
 pub(super) fn git(repo: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    if let Some(real) = direct_git() {
+        return configured(Command::new(real), repo);
+    }
+    git_launcher(repo)
+}
+
+/// `git` by name, through whatever launcher PATH holds. For a command that can
+/// write, run a hook, ask a credential helper or open a transport: those keep
+/// the exact environment they have always had.
+fn git_launcher(repo: &Path) -> Command {
+    configured(Command::new("git"), repo)
+}
+
+fn configured(mut cmd: Command, repo: &Path) -> Command {
     cmd.current_dir(repo);
     // Never let git block waiting on terminal input. Without this it could
     // stall forever on a credential or host-key prompt (e.g. during push); a
@@ -531,6 +592,20 @@ pub(crate) fn check_args(args: &[String]) -> Result<(), String> {
 /// the identical argument vectors through `ssh_git`, so staging, discard,
 /// commit, push, pull and branch switching share a single implementation
 /// instead of a local and a remote copy that drift.
+/// Whether a `git_run` vector only reads. These are the calls the app repeats
+/// on its own (the branch label on every pane row, inline blame per cursor
+/// line, ref and worktree listings), so they skip the launcher; see
+/// [`direct_git`]. Anything not named here is treated as a write.
+fn is_read_only(args: &[String]) -> bool {
+    let second = args.get(1).map(String::as_str);
+    match args[0].as_str() {
+        "blame" | "diff" | "for-each-ref" | "ls-tree" | "rev-parse" | "show-ref" => true,
+        "branch" => second == Some("--show-current") && args.len() == 2,
+        "stash" | "worktree" => second == Some("list"),
+        _ => false,
+    }
+}
+
 #[tauri::command]
 pub async fn git_run(repo_path: String, args: Vec<String>) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || git_run_inner(repo_path, args))
@@ -552,7 +627,11 @@ pub(super) fn git_run_inner(repo_path: String, args: Vec<String>) -> Result<Stri
     } else {
         require_root(&repo_path)?
     };
-    let mut cmd = git(&root);
+    let mut cmd = if is_read_only(&args) {
+        git(&root)
+    } else {
+        git_launcher(&root)
+    };
     cmd.args(&args);
     let out = run(cmd);
     // `git init` is the one subcommand that changes what `find_repo_root` would
@@ -608,7 +687,7 @@ fn git_apply_patch_inner(
         return Err("git apply: empty patch".into());
     }
     let root = require_root(&repo_path)?;
-    let mut cmd = git(&root);
+    let mut cmd = git_launcher(&root);
     cmd.arg("apply");
     if cached {
         cmd.arg("--cached");
@@ -1035,6 +1114,65 @@ fn git_commit_detail_inner(repo_path: String, sha: String) -> Result<CommitDetai
 mod tests {
     use super::{check_args, git, git_run_inner};
     use std::process::Stdio;
+
+    /// Only the standard Git for Windows layout skips its launcher. A shim from
+    /// another package manager says nothing about where the real binary is, so
+    /// it has to fall back to `git` by name rather than guess.
+    #[cfg(windows)]
+    #[test]
+    fn only_a_git_for_windows_launcher_resolves_to_the_real_binary() {
+        let base = std::env::temp_dir().join(format!("tedi-direct-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for dir in ["Git/cmd", "Git/mingw64/bin", "scoop/shims", "bare/cmd"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        for exe in [
+            "Git/cmd/git.exe",
+            "Git/mingw64/bin/git.exe",
+            "scoop/shims/git.exe",
+            "bare/cmd/git.exe",
+        ] {
+            std::fs::write(base.join(exe), b"").unwrap();
+        }
+        let real = |launcher: &str| super::real_git_behind(&base.join(launcher));
+        assert_eq!(
+            real("Git/cmd/git.exe"),
+            Some(base.join("Git").join("mingw64").join("bin").join("git.exe"))
+        );
+        assert_eq!(real("scoop/shims/git.exe"), None, "not a `cmd` folder");
+        assert_eq!(real("bare/cmd/git.exe"), None, "no binary beside it");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The launcher is skipped for reads only. A vector that can write, run a
+    /// hook or reach a remote must keep going through it.
+    #[test]
+    fn only_reads_skip_the_launcher() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for args in [
+            &["branch", "--show-current"][..],
+            &["blame", "--porcelain", "-L", "3,3", "--", "a.rs"][..],
+            &["rev-parse", "--verify", "-q", "HEAD"][..],
+            &["worktree", "list", "--porcelain"][..],
+            &["stash", "list"][..],
+            &["diff", "--cached", "--", "a.rs"][..],
+        ] {
+            assert!(super::is_read_only(&v(args)), "{args:?} only reads");
+        }
+        for args in [
+            &["branch", "-D", "x"][..],
+            &["branch", "--show-current", "x"][..],
+            &["worktree", "remove", "/r/x"][..],
+            &["stash", "push"][..],
+            &["stash"][..],
+            &["commit", "-m", "x"][..],
+            &["push"][..],
+            &["fetch", "--prune"][..],
+            &["checkout", "main"][..],
+        ] {
+            assert!(!super::is_read_only(&v(args)), "{args:?} is not a read");
+        }
+    }
 
     /// A read stopped at the record cap ends mid-entry, and the fragment left
     /// behind parses as a real row for a file that does not exist.
