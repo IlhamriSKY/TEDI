@@ -243,7 +243,7 @@ export function useGitStatusPoll(rootPath: string | null): GitDecorationData {
   // Watched once the first fetch says which repository this is; the same
   // cadence and focus rules as Source Control, which shares the watcher.
   const watchRoot = data.status?.isRepo ? data.status.root : null;
-  useRepoRefresh((change) => void fetchNow(change), watchRoot, Boolean(rootPath));
+  useRepoRefresh(fetchNow, watchRoot, Boolean(rootPath));
 
   useEffect(() => {
     // New root: drop stale decorations until the first fetch lands.

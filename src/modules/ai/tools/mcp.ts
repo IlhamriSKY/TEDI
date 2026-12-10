@@ -152,6 +152,22 @@ function mcpToolToAiTool(mcpTool: McpTool, config: McpServerConfig, ctx: ToolCon
 // Servers we've already toasted as down, so an enabled-but-unreachable server is
 // flagged once per outage (not every turn). Cleared when the server reconnects.
 const _warnedFailedServers = new Set<string>();
+const _warnedBudgetServers = new Set<string>();
+export const MAX_MCP_TOOLS_PER_SERVER = 40;
+export const MAX_MCP_TOOLS_TOTAL = 80;
+export const MAX_MCP_SCHEMA_CHARS_TOTAL = 120_000;
+
+function definitionChars(value: McpTool): number {
+  try {
+    return (
+      value.name.length +
+      (value.description?.length ?? 0) +
+      JSON.stringify(value.inputSchema).length
+    );
+  } catch {
+    return MAX_MCP_SCHEMA_CHARS_TOTAL;
+  }
+}
 
 export async function buildMcpToolsAsync(ctx: ToolContext): Promise<Record<string, Tool>> {
   const [servers, serversEnabled] = await Promise.all([getMcpServers(), getMcpServersEnabled()]);
@@ -170,13 +186,26 @@ export async function buildMcpToolsAsync(ctx: ToolContext): Promise<Record<strin
     enabled.map((s) => getMcpClient(s, ctx.getCwd() ?? undefined)),
   );
 
+  // Across every server: the cap it is held to is a total.
+  let schemaChars = 0;
   for (const [i, server] of enabled.entries()) {
     const settled = connected[i];
     try {
       if (settled.status === "rejected") throw settled.reason;
       const client = settled.value;
       _warnedFailedServers.delete(server.name); // recovered
+      let serverTools = 0;
+      let budgetExceeded = false;
       for (const mcpTool of client.tools) {
+        const chars = definitionChars(mcpTool);
+        if (
+          serverTools >= MAX_MCP_TOOLS_PER_SERVER ||
+          Object.keys(tools).length >= MAX_MCP_TOOLS_TOTAL ||
+          schemaChars + chars > MAX_MCP_SCHEMA_CHARS_TOTAL
+        ) {
+          budgetExceeded = true;
+          continue;
+        }
         // Clamp to 64 chars: a long server+tool combo overflows the provider's
         // tool-name limit and 400s the WHOLE turn, not just this tool.
         const base = clampToolKey(
@@ -187,6 +216,15 @@ export async function buildMcpToolsAsync(ctx: ToolContext): Promise<Record<strin
         let aiName = base;
         for (let n = 2; tools[aiName]; n++) aiName = clampToolKey(`${base}_${n}`);
         tools[aiName] = mcpToolToAiTool(mcpTool, server, ctx);
+        serverTools++;
+        schemaChars += chars;
+      }
+      if (budgetExceeded && !_warnedBudgetServers.has(server.name)) {
+        _warnedBudgetServers.add(server.name);
+        toast(
+          `MCP server "${server.name}" exceeded TEDI's tool/schema budget; only the first ${serverTools} tools are available.`,
+          { variant: "warning" },
+        );
       }
     } catch (e) {
       // Server failed to start — skip its tools, and tell the user once (an

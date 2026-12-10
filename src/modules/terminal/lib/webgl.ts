@@ -62,6 +62,45 @@ export function nextContextLossState(
   return { reloads: mayReload ? priors + 1 : priors, lastLossAt: now, mayReload };
 }
 
+/** The one private field of the addon's renderer this module reaches into. */
+type BlinkOwner = { _renderer?: { _cursorBlinkStateManager?: { dispose(): void } } };
+
+/**
+ * Dispose a WebGL addon, and the cursor blink timer its renderer leaves behind.
+ *
+ * `@xterm/addon-webgl` 0.19 registers every disposable of `WebglRenderer` for
+ * disposal except `_cursorBlinkStateManager`. Dispose the addon of a FOCUSED
+ * terminal and that manager's 600 ms `setInterval` keeps running, and its
+ * callback closes over the renderer: the GL canvas and its context, the
+ * link-layer canvas, the whole glyph atlas and, through it, the terminal itself
+ * can never be collected.
+ *
+ * TEDI disposes and re-creates the addon every time a pane is hidden and shown,
+ * so that was one leaked renderer per tab switch. Measured on a window open for
+ * a day with 7 terminals: 1,599 live canvas elements of which 11 were in the
+ * document, 385 of them orphaned link layers and 382 orphaned 512x512 atlas
+ * pages, 631 MB of canvas memory in a 1.17 GB renderer. Those 385 dead
+ * renderers also each held a GL context, which is what pushed live panes past
+ * Chromium's ~16-context ceiling and into the context-loss storms below.
+ *
+ * The timer is stopped AFTER the addon is disposed: by then the terminal has
+ * switched renderers, so nothing can start a new one on the dead renderer.
+ */
+function disposeAddon(webgl: WebglAddon): void {
+  try {
+    webgl.dispose();
+  } catch {
+    /* ignore */
+  }
+  try {
+    // shortcut: reads a private field of addon-webgl 0.19; drop this once the
+    // addon registers `_cursorBlinkStateManager` for disposal itself.
+    (webgl as unknown as BlinkOwner)._renderer?._cursorBlinkStateManager?.dispose();
+  } catch {
+    /* ignore */
+  }
+}
+
 /**
  * Whether this session should be holding a GL context at all. Every condition
  * lives here rather than being re-checked at each of the five call sites (first
@@ -76,7 +115,14 @@ export function nextContextLossState(
  * exists to absorb.
  */
 export function shouldUseWebgl(s: Session): boolean {
-  return s.webglEnabled && s.visible && s.term.element != null && !wallpaperActive();
+  const el = s.term.element;
+  // Not while the terminal's element is out of the document: a pane coming back
+  // from a detach (a workspace switch, a split) is marked visible a moment
+  // before `attachSession` puts its element into the new container, and that
+  // attach is what loads the renderer, against a container with a real size.
+  return (
+    s.webglEnabled && s.visible && el != null && el.isConnected !== false && !wallpaperActive()
+  );
 }
 
 /**
@@ -92,7 +138,7 @@ export function loadWebglRenderer(s: Session): void {
   try {
     const webgl = new WebglAddon();
     webgl.onContextLoss(() => {
-      webgl.dispose();
+      disposeAddon(webgl);
       if (s.webglAddon !== webgl) return;
       s.webglAddon = null;
       const next = nextContextLossState(s.webglLossReloads, s.webglLossAt, Date.now());
@@ -117,14 +163,15 @@ export function loadWebglRenderer(s: Session): void {
   }
 }
 
-/** Dispose any active WebGL renderer on the session and clear the slot. */
+/**
+ * Dispose any active WebGL renderer on the session and clear the slot. Also the
+ * way to let go of it before `term.dispose()`: xterm disposes a loaded addon on
+ * its own, but through the path that leaves the blink timer running (see
+ * `disposeAddon`), and a closed terminal is usually the focused one.
+ */
 export function disposeWebglRenderer(s: Session): void {
   if (!s.webglAddon) return;
-  try {
-    s.webglAddon.dispose();
-  } catch {
-    /* ignore */
-  }
+  disposeAddon(s.webglAddon);
   s.webglAddon = null;
 }
 

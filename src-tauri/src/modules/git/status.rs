@@ -27,26 +27,68 @@ const STATUS_WALK_BUDGET: Duration = Duration::from_secs(3);
 /// demoted for the rest of the session.
 const SLOW_WALK_RETRY: Duration = Duration::from_secs(300);
 
-/// Repo roots whose untracked walk overran `STATUS_WALK_BUDGET`, and when.
-fn slow_walks() -> &'static Mutex<HashMap<PathBuf, Instant>> {
-    static SLOW: OnceLock<Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
+/// How long the COLLAPSED listing may take. Unlike the full one its cost is
+/// bounded by the repository, not by the working tree, so a slow answer is a
+/// real one worth waiting for: a checkout of 52,000 files with modified LFS
+/// files measured between 4.6 and 20 s on different runs, every time, because
+/// git re-runs the clean filter over each modified file on every status. Under
+/// the old 3 s that repository never listed at all.
+const COLLAPSED_WALK_BUDGET: Duration = Duration::from_secs(30);
+
+/// A status whose listing took longer than this skips its line counts. The two
+/// `diff --numstat` behind them read the same modified files again (7.1 s
+/// beside that 4.6 s status), so on a repository this slow the `+N -M` chips
+/// would more than double every refresh.
+const LINE_COUNT_BUDGET: Duration = Duration::from_secs(2);
+
+/// Paths set aside for `SLOW_WALK_RETRY`, and when.
+type Marks = Mutex<HashMap<PathBuf, Instant>>;
+
+/// Repo roots whose untracked walk overran `STATUS_WALK_BUDGET`.
+fn slow_walks() -> &'static Marks {
+    static SLOW: OnceLock<Marks> = OnceLock::new();
     SLOW.get_or_init(Default::default)
 }
 
-fn walk_recently_overran(root: &Path) -> bool {
-    slow_walks()
+/// Paths whose status overran even collapsed. Keyed by the path ASKED about,
+/// not the root it resolves to, so answering costs no `rev-parse` either.
+fn stalled() -> &'static Marks {
+    static STALLED: OnceLock<Marks> = OnceLock::new();
+    STALLED.get_or_init(Default::default)
+}
+
+fn recently_marked(marks: &Marks, path: &Path) -> bool {
+    marks
         .lock()
         .unwrap()
-        .get(root)
+        .get(path)
         .is_some_and(|at| at.elapsed() < SLOW_WALK_RETRY)
 }
 
-fn mark_walk_overran(root: &Path) {
-    let mut map = slow_walks().lock().unwrap();
+fn mark(marks: &Marks, path: &Path) {
+    let mut map = marks.lock().unwrap();
     // Drop expired entries here rather than on read, so the map cannot grow
-    // with every repo root a long session ever visited.
+    // with every path a long session ever visited.
     map.retain(|_, at| at.elapsed() < SLOW_WALK_RETRY);
-    map.insert(root.to_path_buf(), Instant::now());
+    map.insert(path.to_path_buf(), Instant::now());
+}
+
+fn walk_recently_overran(root: &Path) -> bool {
+    recently_marked(slow_walks(), root)
+}
+
+fn mark_walk_overran(root: &Path) {
+    mark(slow_walks(), root);
+}
+
+/// What a status answers for a repository that cannot be listed in time.
+fn stalled_error() -> String {
+    format!(
+        "git status did not finish within {}s: this repository is too large to scan. \
+         Trying again in {} minutes.",
+        COLLAPSED_WALK_BUDGET.as_secs(),
+        SLOW_WALK_RETRY.as_secs() / 60
+    )
 }
 
 /// `git status` for the panel. `untracked` is the `--untracked-files` mode:
@@ -388,6 +430,38 @@ fn count_file_lines(path: &str) -> Option<u32> {
     Some(if text.ends_with('\n') { n } else { n + 1 })
 }
 
+/// The raw `git status` listing: `(output, cut short by the record cap, listed
+/// with untracked files folded into their directories)`, or `None` when even
+/// the collapsed listing overran its budget.
+fn list_changes(root: &Path) -> Result<Option<(String, bool, bool)>, String> {
+    // One row costs at most two records (a rename prints its source as a
+    // record of its own), plus the leading `## branch` header, so this can
+    // never cut the list short of `MAX_CHANGES` rows.
+    let cap = MAX_CHANGES * 2 + 1;
+    // Listing every untracked file is what makes the panel useful on a normal
+    // repo and ruinous on a huge one, so ask for it under a budget and settle
+    // for the collapsed listing when it overruns.
+    if !walk_recently_overran(root) {
+        if let Some((raw, cut_short)) =
+            run_capped(status_cmd(root, "all"), cap, STATUS_WALK_BUDGET)?
+        {
+            return Ok(Some((raw, cut_short, false)));
+        }
+        log::info!(
+            "git_status: {} took over {}s to list untracked files; \
+             collapsing them into their folders for the next {}s",
+            root.display(),
+            STATUS_WALK_BUDGET.as_secs(),
+            SLOW_WALK_RETRY.as_secs()
+        );
+        mark_walk_overran(root);
+    }
+    Ok(
+        run_capped(status_cmd(root, "normal"), cap, COLLAPSED_WALK_BUDGET)?
+            .map(|(raw, cut_short)| (raw, cut_short, true)),
+    )
+}
+
 #[tauri::command]
 pub async fn git_status(repo_path: String, line_counts: Option<bool>) -> Result<GitStatus, String> {
     // A sync `#[tauri::command]` runs on the WebView2 UI (main) thread on
@@ -407,6 +481,15 @@ pub async fn git_status(repo_path: String, line_counts: Option<bool>) -> Result<
 
 fn git_status_inner(repo_path: String, line_counts: bool) -> Result<GitStatus, String> {
     let start = PathBuf::from(&repo_path);
+    // A repository that just failed to list in time is not asked again for a
+    // while. The views that got the error have no root to watch, so they poll
+    // every 2.5 s, and each of those used to start another status that would
+    // overrun too. Through Git for Windows' launcher the kill then only
+    // reached the launcher: 30 real `git.exe` (741 MB) with 28 `git-lfs` were
+    // found running at once behind a window that had been open for a day.
+    if recently_marked(stalled(), &start) {
+        return Err(stalled_error());
+    }
     let Some(root) = find_repo_root(&start) else {
         return Ok(GitStatus {
             is_repo: false,
@@ -421,75 +504,21 @@ fn git_status_inner(repo_path: String, line_counts: bool) -> Result<GitStatus, S
         });
     };
 
-    // Fan out two independent git subprocesses. `--branch` folds the branch
-    // name, upstream, and ahead/behind counts into the status output's first
-    // `-z` record, so we no longer spawn separate rev-parse/rev-list processes
-    // every refresh (the panel auto-polls, and two pollers ran in parallel -
-    // that fan-out piled up dozens of short-lived git.exe in Task Manager).
-    // Joining here blocks, which is why the public `git_status` command hands
-    // this entire body to the blocking pool (see the async wrapper above): a
-    // sync command would run on the Windows UI thread and freeze the app.
-    let status_handle = {
-        let root = root.clone();
-        // `(output, cut short by the record cap, listed with untracked files
-        // folded into their directories)`.
-        thread::spawn(move || -> Result<(String, bool, bool), String> {
-            // One row costs at most two records (a rename prints its source as
-            // a record of its own), plus the leading `## branch` header, so
-            // this can never cut the list short of `MAX_CHANGES` rows.
-            let cap = MAX_CHANGES * 2 + 1;
-            // Listing every untracked file is what makes the panel useful on a
-            // normal repo and ruinous on a huge one, so ask for it under a
-            // budget and settle for the collapsed listing when it overruns.
-            if !walk_recently_overran(&root) {
-                if let Some((raw, cut_short)) =
-                    run_capped(status_cmd(&root, "all"), cap, STATUS_WALK_BUDGET)?
-                {
-                    return Ok((raw, cut_short, false));
-                }
-                log::info!(
-                    "git_status: {} took over {}s to list untracked files; \
-                     collapsing them into their folders for the next {}s",
-                    root.display(),
-                    STATUS_WALK_BUDGET.as_secs(),
-                    SLOW_WALK_RETRY.as_secs()
-                );
-                mark_walk_overran(&root);
-            }
-            let (raw, cut_short) =
-                run_capped(status_cmd(&root, "normal"), cap, STATUS_WALK_BUDGET)?
-                    .ok_or_else(|| "git status timed out".to_string())?;
-            Ok((raw, cut_short, true))
-        })
+    // The status runs first and alone, because its rows decide which line
+    // counts are worth a process at all. `--branch` folds the branch name,
+    // upstream and ahead/behind counts into its first `-z` record, so there is
+    // no separate rev-parse/rev-list either. Everything here blocks, which is
+    // why the public `git_status` command hands this body to the blocking pool
+    // (see the async wrapper above): a sync command would run on the Windows UI
+    // thread and freeze the app.
+    let listing = Instant::now();
+    let Some((raw, cut_short, collapsed)) = list_changes(&root)? else {
+        mark(stalled(), &start);
+        log::warn!("git_status: {}: {}", root.display(), stalled_error());
+        return Err(stalled_error());
     };
-    let numstat_handle = {
-        let root = root.clone();
-        // Two reads, one thread. A staged row's line counts are index-vs-HEAD
-        // and an unstaged row's are worktree-vs-index; the single
-        // `diff --numstat HEAD` this replaced measured the sum of both against
-        // HEAD, so a partially-staged file showed the same total twice.
-        // Sequential on purpose: the poller's git.exe fan-out is what the
-        // comment above is guarding against.
-        //
-        // Skipped outright when nobody will draw the counts. The two `diff
-        // --numstat` are 45-57% of a whole status (measured 67-78 ms against
-        // 41-62 ms for the status itself), and the Explorer refreshes on every
-        // change to the tree while Source Control is usually closed.
-        thread::spawn(move || {
-            if line_counts {
-                (numstat(&root, true), numstat(&root, false))
-            } else {
-                (HashMap::new(), HashMap::new())
-            }
-        })
-    };
-
-    let (raw, cut_short, collapsed) = status_handle
-        .join()
-        .map_err(|_| "git status thread panicked".to_string())??;
-    let (staged_stats, work_stats) = numstat_handle
-        .join()
-        .map_err(|_| "numstat thread panicked".to_string())?;
+    // Decided on the listing alone, before any line count has run.
+    let line_counts = line_counts && listing.elapsed() < LINE_COUNT_BUDGET;
 
     // First `-z` record is the `## ...` branch header; the rest are file
     // entries. Split it off so the porcelain parser never sees the header.
@@ -512,6 +541,27 @@ fn git_status_inner(repo_path: String, line_counts: bool) -> Result<GitStatus, S
     // fallback can have hidden.
     let hid_untracked = collapsed && changes.iter().any(|c| c.relative.ends_with('/'));
     let truncated = capped || cut_short || hid_untracked;
+    // A staged row's line counts are index-vs-HEAD and an unstaged row's are
+    // worktree-vs-index, so they are two reads, and each is run only when a
+    // row will use it. They used to run on every refresh beside the status:
+    // three git processes for a clean tree that needs one, and the two `diff
+    // --numstat` are 45-57% of a whole status (67-78 ms against 41-62 ms).
+    // Nothing staged is the usual state while work is in progress, which
+    // drops the `--cached` read; a view that draws no counts (the Explorer's
+    // decorations) drops both. At most two git processes run at once, as
+    // before.
+    let want_staged = line_counts && changes.iter().any(|c| c.staged);
+    let want_work = line_counts && changes.iter().any(|c| !c.staged && c.status != "untracked");
+    let (staged_stats, work_stats) = thread::scope(|s| {
+        let staged = want_staged.then(|| s.spawn(|| numstat(&root, true)));
+        let work = if want_work {
+            numstat(&root, false)
+        } else {
+            HashMap::new()
+        };
+        let staged = staged.and_then(|h| h.join().ok()).unwrap_or_default();
+        (staged, work)
+    });
     // `git diff --numstat` only knows about tracked files, so an untracked row's
     // `+N` chip costs a real file read. That read is bounded per file (512 KB,
     // see `count_file_lines`) but was unbounded in COUNT, and this pass reruns on
@@ -810,6 +860,20 @@ mod tests {
         }
     }
 
+    /// Once a path has failed to list in time it must answer at once, without a
+    /// git process: the views that got the error keep polling every 2.5 s.
+    /// The path does not exist, so anything but the memo would say "not a repo".
+    #[test]
+    fn a_stalled_path_is_not_asked_again() {
+        let path = std::env::temp_dir().join(format!("tedi-stalled-{}", std::process::id()));
+        let asked = path.to_string_lossy().to_string();
+        let before = super::git_status_inner(asked.clone(), true).expect("not a repo");
+        assert!(!before.is_repo);
+        super::mark(super::stalled(), &path);
+        let err = super::git_status_inner(asked, true).expect_err("answered from the memo");
+        assert!(err.contains("too large to scan"), "{err}");
+    }
+
     /// Opting out of line counts must change ONLY the counts: the same rows, in
     /// the same states, just without the two `diff --numstat` behind the chips.
     /// Skipped when `git` is absent, like the worktree test below.
@@ -851,6 +915,13 @@ mod tests {
         assert!(commit.status.success(), "commit failed");
         std::fs::write(tmp.join("a.txt"), "one\ntwo\nthree\nfour\nfive\n").expect("modify");
         std::fs::write(tmp.join("b.txt"), "x\ny\n").expect("untracked");
+        // A staged row too, so both line-count reads have a row to serve.
+        std::fs::write(tmp.join("c.txt"), "p\nq\nr\n").expect("staged");
+        git_run_inner(
+            root.clone(),
+            vec!["add".into(), "-A".into(), "--".into(), "c.txt".into()],
+        )
+        .expect("stage");
 
         let full = super::git_status_inner(root.clone(), true).expect("full status");
         let lean = super::git_status_inner(root.clone(), false).expect("lean status");
@@ -864,10 +935,26 @@ mod tests {
             v
         };
         assert_eq!(rows(&full), rows(&lean), "the same rows either way");
-        assert_eq!(rows(&full).len(), 2, "one modified, one untracked");
-        assert!(
-            full.changes.iter().any(|c| c.added > 0),
-            "the full status carries line counts"
+        assert_eq!(
+            rows(&full).len(),
+            3,
+            "one modified, one untracked, one staged"
+        );
+        // Each side is read only when a row needs it, so each must still land
+        // on its own row: index-vs-HEAD on the staged one, worktree-vs-index on
+        // the unstaged one.
+        let added = |name: &str| {
+            full.changes
+                .iter()
+                .find(|c| c.relative == name)
+                .map(|c| (c.added, c.staged))
+        };
+        assert_eq!(added("a.txt"), Some((2, false)), "worktree-vs-index");
+        assert_eq!(added("c.txt"), Some((3, true)), "index-vs-HEAD");
+        assert_eq!(
+            added("b.txt"),
+            Some((2, false)),
+            "an untracked file is counted"
         );
         assert!(
             lean.changes

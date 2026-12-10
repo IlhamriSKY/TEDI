@@ -1,16 +1,13 @@
 import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { cn } from "@/lib/utils";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 import {
+  CONTENT_ZOOM_DEFAULT,
+  CONTENT_ZOOM_MAX,
+  CONTENT_ZOOM_MIN,
+  CONTENT_ZOOM_STEP,
   UI_ZOOM_DEFAULT,
   UI_ZOOM_MAX,
   UI_ZOOM_MIN,
@@ -24,7 +21,7 @@ import {
   setAiCompletionSound,
   setAutoOpenProjectUrl,
   setAutostart,
-  setRestoreWindowState,
+  setContentZoom,
   setUiZoom,
   setShowHiddenFiles,
   setShowSourceControl,
@@ -43,19 +40,91 @@ import { useEffect, useRef, useState } from "react";
 import { Label } from "../components/Label";
 import { SectionHeader } from "../components/SectionHeader";
 import { SettingRow } from "../components/SettingRow";
+import { SettingSelect } from "../components/SettingSelect";
 import { SettingsAccordion } from "../components/SettingsAccordion";
 import { AdditionalPathEditor } from "./components/AdditionalPathEditor";
 import { CliAgentsCard } from "./components/CliAgentsCard";
 import { UploadButton } from "../components/UploadButton";
-import { ChevronDown, Download } from "lucide-react";
+import { Download } from "lucide-react";
 
 type ShimInstallResult =
   | { status: "installed"; path: string; target: string; on_path: boolean }
   | { status: "not_applicable"; message: string };
 
+/**
+ * A zoom slider row. The value is mirrored locally while dragging and written
+ * on release, so a drag does not hit the prefs store and its cross-window
+ * broadcast on every pointer move.
+ */
+function ZoomRow({
+  title,
+  description,
+  value,
+  min,
+  max,
+  step,
+  reset,
+  onCommit,
+}: {
+  title: string;
+  description: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  reset: number;
+  onCommit: (value: number) => void;
+}) {
+  const [draft, setDraft] = useState(value);
+  const dragging = useRef(false);
+  useEffect(() => {
+    if (!dragging.current) setDraft(value);
+  }, [value]);
+  return (
+    <SettingRow title={title} description={description}>
+      <div className="flex w-64 items-center gap-2.5">
+        <Slider
+          min={min}
+          max={max}
+          step={step}
+          value={[draft]}
+          onValueChange={(values) => {
+            const next = values[0];
+            if (typeof next !== "number") return;
+            dragging.current = true;
+            setDraft(next);
+          }}
+          onValueCommit={(values) => {
+            const next = values[0];
+            dragging.current = false;
+            if (typeof next === "number") onCommit(next);
+          }}
+          aria-label={title}
+        />
+        <span className="text-muted-foreground w-10 shrink-0 text-right font-mono text-[11px] tabular-nums">
+          {Math.round(draft * 100)}%
+        </span>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="h-7 shrink-0 px-2 text-[11px]"
+          disabled={draft === reset}
+          onClick={() => {
+            setDraft(reset);
+            onCommit(reset);
+          }}
+          aria-label={`Reset ${title.toLowerCase()}`}
+        >
+          Reset
+        </Button>
+      </div>
+    </SettingRow>
+  );
+}
+
 export function GeneralSection() {
   const autostart = usePreferencesStore((s) => s.autostart);
-  const restoreWindowState = usePreferencesStore((s) => s.restoreWindowState);
   const terminalWebglEnabled = usePreferencesStore((s) => s.terminalWebglEnabled);
   const terminalFontSize = usePreferencesStore((s) => s.terminalFontSize);
   const terminalScrollback = usePreferencesStore((s) => s.terminalScrollback);
@@ -69,15 +138,8 @@ export function GeneralSection() {
   const autoOpenProjectUrl = usePreferencesStore((s) => s.autoOpenProjectUrl);
   const snapshotPreview = usePreferencesStore((s) => s.snapshotPreview);
   const uiZoom = usePreferencesStore((s) => s.uiZoom);
+  const contentZoom = usePreferencesStore((s) => s.contentZoom);
   const fontFamily = usePreferencesStore((s) => s.fontFamily);
-  // Local mirror for live drag. Persisted on slider release so we don't
-  // hit the prefs store + cross-window emit on every mousemove tick.
-  const [zoomDraft, setZoomDraft] = useState(uiZoom);
-  const zoomDragging = useRef(false);
-  useEffect(() => {
-    if (!zoomDragging.current) setZoomDraft(uiZoom);
-  }, [uiZoom]);
-  const zoomPct = Math.round(zoomDraft * 100);
 
   // Reconcile autostart pref with actual OS state on mount; the user may have
   // toggled it from System Settings.
@@ -132,52 +194,33 @@ export function GeneralSection() {
 
   return (
     <div className="flex flex-col gap-6">
-      <SectionHeader title="General" description="Editor, zoom, and startup." />
+      <SectionHeader
+        title="General"
+        description="Zoom, fonts, the terminal, panels, notifications and startup."
+      />
 
       <div className="flex flex-col gap-2">
         <Label>Zoom</Label>
-        <SettingRow
+        <ZoomRow
           title="UI zoom level"
-          description="Scales the app interface only: header, tabs, sidebar, panels and status bar. The terminal and code editor zoom with Ctrl + / Ctrl - instead. Range 50%–200%."
-        >
-          <div className="flex w-64 items-center gap-2.5">
-            <Slider
-              min={UI_ZOOM_MIN}
-              max={UI_ZOOM_MAX}
-              step={UI_ZOOM_STEP}
-              value={[zoomDraft]}
-              onValueChange={(values) => {
-                const next = values[0];
-                if (typeof next !== "number") return;
-                zoomDragging.current = true;
-                setZoomDraft(next);
-              }}
-              onValueCommit={(values) => {
-                const next = values[0];
-                zoomDragging.current = false;
-                if (typeof next === "number") void setUiZoom(next);
-              }}
-              aria-label="UI zoom level"
-            />
-            <span className="text-muted-foreground w-10 shrink-0 text-right font-mono text-[11px] tabular-nums">
-              {zoomPct}%
-            </span>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-7 shrink-0 px-2 text-[11px]"
-              disabled={zoomDraft === UI_ZOOM_DEFAULT}
-              onClick={() => {
-                setZoomDraft(UI_ZOOM_DEFAULT);
-                void setUiZoom(UI_ZOOM_DEFAULT);
-              }}
-              aria-label="Reset zoom"
-            >
-              Reset
-            </Button>
-          </div>
-        </SettingRow>
+          description="Scales the app interface only: header, tabs, sidebar, panels and status bar. Range 50% to 200%."
+          value={uiZoom}
+          min={UI_ZOOM_MIN}
+          max={UI_ZOOM_MAX}
+          step={UI_ZOOM_STEP}
+          reset={UI_ZOOM_DEFAULT}
+          onCommit={(v) => void setUiZoom(v)}
+        />
+        <ZoomRow
+          title="Content zoom level"
+          description="Scales the terminal and the code editor on top of their font sizes. The same zoom as Ctrl + and Ctrl -. Range 50% to 300%."
+          value={contentZoom}
+          min={CONTENT_ZOOM_MIN}
+          max={CONTENT_ZOOM_MAX}
+          step={CONTENT_ZOOM_STEP}
+          reset={CONTENT_ZOOM_DEFAULT}
+          onCommit={(v) => void setContentZoom(v)}
+        />
       </div>
 
       <div className="flex flex-col gap-2">
@@ -186,28 +229,17 @@ export function GeneralSection() {
           title="Font family"
           description="Monospace font for the terminal and code editor. Falls back to a bundled Nerd Font when the chosen font isn't installed, so the choice is always safe."
         >
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button variant="outline" className="h-9 justify-between gap-2 px-2.5 text-[12px]">
-                <span>
-                  {CONTENT_FONT_OPTIONS.find((o) => o.id === fontFamily)?.label ?? "System default"}
-                </span>
-                <ChevronDown size={12} strokeWidth={2} className="opacity-70" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="min-w-52">
-              {CONTENT_FONT_OPTIONS.map((o) => (
-                <DropdownMenuItem
-                  key={o.id}
-                  onSelect={() => void setFontFamily(o.id)}
-                  className={cn("text-[12px]", o.id === fontFamily && "bg-accent/50")}
-                  style={o.family ? { fontFamily: `"${o.family}", monospace` } : undefined}
-                >
-                  {o.label}
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
+          <SettingSelect
+            label="Font family"
+            value={fontFamily}
+            fallback="System default"
+            options={CONTENT_FONT_OPTIONS.map((o) => ({
+              value: o.id,
+              label: o.label,
+              style: o.family ? { fontFamily: `"${o.family}", monospace` } : undefined,
+            }))}
+            onChange={(id) => void setFontFamily(id)}
+          />
         </SettingRow>
       </div>
 
@@ -240,49 +272,28 @@ export function GeneralSection() {
           <Switch checked={terminalWebglEnabled} onCheckedChange={onToggleTerminalWebgl} />
         </SettingRow>
         <SettingRow title="Font size" description="Terminal text size.">
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button variant="outline" className="h-9 justify-between gap-2 px-2.5 text-[12px]">
-                <span>{terminalFontSize} px</span>
-                <ChevronDown size={12} strokeWidth={2} className="opacity-70" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="min-w-25">
-              {TERMINAL_FONT_SIZES.map((size) => (
-                <DropdownMenuItem
-                  key={size}
-                  onSelect={() => onPickTerminalFontSize(size)}
-                  className={cn("text-[12px]", size === terminalFontSize && "bg-accent/50")}
-                >
-                  {size} px
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
+          <SettingSelect
+            label="Terminal font size"
+            value={terminalFontSize}
+            fallback={`${terminalFontSize} px`}
+            options={TERMINAL_FONT_SIZES.map((size) => ({ value: size, label: `${size} px` }))}
+            onChange={onPickTerminalFontSize}
+          />
         </SettingRow>
         <SettingRow
           title="Scrollback limit"
           description="Max lines you can scroll back per terminal. Lower uses less memory, like a CMD screen-buffer cap. Applies to open terminals instantly."
         >
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button variant="outline" className="h-9 justify-between gap-2 px-2.5 text-[12px]">
-                <span>{terminalScrollback.toLocaleString()} lines</span>
-                <ChevronDown size={12} strokeWidth={2} className="opacity-70" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="min-w-25">
-              {TERMINAL_SCROLLBACK_OPTIONS.map((n) => (
-                <DropdownMenuItem
-                  key={n}
-                  onSelect={() => void setTerminalScrollback(n)}
-                  className={cn("text-[12px]", n === terminalScrollback && "bg-accent/50")}
-                >
-                  {n.toLocaleString()} lines
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
+          <SettingSelect
+            label="Scrollback limit"
+            value={terminalScrollback}
+            fallback={`${terminalScrollback.toLocaleString()} lines`}
+            options={TERMINAL_SCROLLBACK_OPTIONS.map((n) => ({
+              value: n,
+              label: `${n.toLocaleString()} lines`,
+            }))}
+            onChange={(n) => void setTerminalScrollback(n)}
+          />
         </SettingRow>
         <AdditionalPathEditor />
         <CliAgentsCard />
@@ -339,7 +350,12 @@ export function GeneralSection() {
 
       <SettingsAccordion
         title="Command line"
-        description="Run `tedi .` from any terminal to open a folder in TEDI."
+        description={
+          <>
+            Run <code className="text-foreground">tedi .</code> from any terminal to open a folder
+            in TEDI.
+          </>
+        }
         summary={
           IS_WINDOWS
             ? "via installer"
@@ -352,14 +368,26 @@ export function GeneralSection() {
           {IS_WINDOWS ? (
             <SettingRow
               title="tedi command"
-              description="The Windows installer adds a `tedi.cmd` shim and appends the install dir to your user PATH. Reinstall TEDI if `tedi .` isn't found."
+              description={
+                <>
+                  The Windows installer adds a <code className="text-foreground">tedi.cmd</code>{" "}
+                  shim and appends the install folder to your user PATH. Reinstall TEDI if{" "}
+                  <code className="text-foreground">tedi .</code> is not found.
+                </>
+              }
             >
-              <span className="text-muted-foreground text-[11px]">via installer</span>
+              <span className="text-muted-foreground text-[11px]">Installed</span>
             </SettingRow>
           ) : (
             <SettingRow
-              title="Install `tedi` command in PATH"
-              description="Drops a wrapper at ~/.local/bin/tedi so terminals can run `tedi .` to open the current folder. Re-run after upgrading TEDI."
+              title="Install the tedi command"
+              description={
+                <>
+                  Puts a wrapper at <code className="text-foreground">~/.local/bin/tedi</code> so a
+                  terminal can run <code className="text-foreground">tedi .</code> to open the
+                  current folder. Run it again after upgrading TEDI.
+                </>
+              }
             >
               <Button
                 variant="outline"
@@ -378,9 +406,17 @@ export function GeneralSection() {
             <span className="text-muted-foreground text-[10.5px]">
               Installed at <code className="text-foreground">{shimStatus.path}</code> →{" "}
               <code className="text-foreground">{shimStatus.target}</code>.{" "}
-              {shimStatus.on_path
-                ? "Open a new terminal and try `tedi .`."
-                : '~/.local/bin isn\'t on your PATH yet - add `export PATH="$HOME/.local/bin:$PATH"` to your shell rc.'}
+              {shimStatus.on_path ? (
+                <>
+                  Open a new terminal and try <code className="text-foreground">tedi .</code>.
+                </>
+              ) : (
+                <>
+                  <code className="text-foreground">~/.local/bin</code> is not on your PATH yet. Add{" "}
+                  <code className="text-foreground">{'export PATH="$HOME/.local/bin:$PATH"'}</code>{" "}
+                  to your shell rc.
+                </>
+              )}
             </span>
           ) : null}
           {shimStatus?.status === "not_applicable" ? (
@@ -433,23 +469,9 @@ export function GeneralSection() {
 
       <div className="flex flex-col gap-2">
         <Label>Startup</Label>
-        <div className="flex flex-col gap-2">
-          <SettingRow
-            title="Launch at login"
-            description="Open TEDI automatically when you sign in."
-          >
-            <Switch checked={autostart} onCheckedChange={(v) => void onToggleAutostart(v)} />
-          </SettingRow>
-          <SettingRow
-            title="Restore window position & size"
-            description="Reopen the main window where you left it. Applies on next launch."
-          >
-            <Switch
-              checked={restoreWindowState}
-              onCheckedChange={(v) => void setRestoreWindowState(v)}
-            />
-          </SettingRow>
-        </div>
+        <SettingRow title="Launch at login" description="Open TEDI automatically when you sign in.">
+          <Switch checked={autostart} onCheckedChange={(v) => void onToggleAutostart(v)} />
+        </SettingRow>
       </div>
     </div>
   );

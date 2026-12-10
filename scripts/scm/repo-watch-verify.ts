@@ -54,7 +54,7 @@ let statusResolvers: ((v: unknown) => void)[] = [];
 const count = (cmd: string) => calls.filter((c) => c.cmd === cmd).length;
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
-const { watchRepo } = await import("../../src/modules/scm/repoWatch");
+const { watchRepo, changeGapMs, pollDue } = await import("../../src/modules/scm/repoWatch");
 const { gitStatus } = await import("../../src/modules/scm/api");
 const REPO = "D:/repo";
 
@@ -116,7 +116,35 @@ assert(
   "nothing to release for a watch that never started",
 );
 
-console.log("5. wired to the Rust side");
+console.log("5. a slow repository is refreshed less often, an ordinary one as before");
+{
+  // 100 ms is an ordinary status; 4,600 ms was measured on a 52,000-file
+  // checkout with 787 modified LFS files, where 2.5 s apart means git never
+  // stops running.
+  assert(changeGapMs(100) === 2500, "an ordinary status keeps the 2.5 s throttle");
+  assert(changeGapMs(0) === 2500, "and so does a repository not measured yet");
+  assert(changeGapMs(4600) === 18_400, "a 4.6 s status waits four times its cost");
+  assert(pollDue(2500, 100, false), "the fast poll still runs every tick on an ordinary repo");
+  assert(pollDue(30_000, 100, true), "and so does the 30 s safety poll");
+  assert(!pollDue(2500, 4600, false), "a fast-poll tick 2.5 s after a 4.6 s status is skipped");
+  assert(!pollDue(30_000, 4600, true), "the safety poll waits out twenty times the cost");
+  assert(pollDue(92_000, 4600, true), "and then runs");
+  const src = readFileSync(join(ROOT, "src/modules/scm/repoWatch.ts"), "utf8");
+  assert(
+    /if \(!watching\) return run\(\);\s*const change = missed\.current;\s*missed\.current = null;\s*if \(change\) run\(change\);/.test(
+      src,
+    ),
+    "a return to the window refreshes only what the watcher saw move, everything without one",
+  );
+  assert(
+    /!document\.hasFocus\(\)\) \{\s*missed\.current = merge\(missed\.current, change\);\s*return;/.test(
+      src,
+    ),
+    "a change that lands while TEDI is away is kept for that return",
+  );
+}
+
+console.log("6. wired to the Rust side");
 {
   const rs = readFileSync(join(ROOT, "src-tauri/src/modules/git/watch.rs"), "utf8");
   const lib = readFileSync(join(ROOT, "src-tauri/src/lib.rs"), "utf8");

@@ -10,11 +10,53 @@ export type SessionMeta = {
 };
 
 const STORE_PATH = "tedi-sessions.json";
+const SHARD_PREFIX = "tedi-session-";
+const MAX_OPEN_SHARDS = 12;
 const KEY_SESSIONS = "sessions";
 const KEY_ACTIVE = "activeId";
 const messagesKey = (id: string) => `messages:${id}`;
 
 const store = new LazyStore(STORE_PATH, { defaults: {}, autoSave: 200 });
+const shards = new Map<string, LazyStore>();
+const dirtyShards = new Map<string, number>();
+
+function markShardDirty(id: string): number {
+  const version = (dirtyShards.get(id) ?? 0) + 1;
+  dirtyShards.set(id, version);
+  return version;
+}
+
+function clearShardVersion(id: string, version: number): void {
+  if (dirtyShards.get(id) === version) dirtyShards.delete(id);
+}
+
+function shardPath(id: string): string {
+  const safe = encodeURIComponent(id).replace(/%/g, "_");
+  return `${SHARD_PREFIX}${safe}.json`;
+}
+
+function shard(id: string): LazyStore {
+  const existing = shards.get(id);
+  if (existing) {
+    shards.delete(id);
+    shards.set(id, existing);
+    return existing;
+  }
+  const next = new LazyStore(shardPath(id), { defaults: {}, autoSave: 200 });
+  shards.set(id, next);
+  for (const [oldId] of shards) {
+    if (shards.size <= MAX_OPEN_SHARDS) break;
+    if (dirtyShards.has(oldId)) continue;
+    // Closed, not just forgotten: the store plugin keeps every store it has
+    // opened until told otherwise, so dropping the handle bounded nothing.
+    void shards
+      .get(oldId)
+      ?.close()
+      .catch(() => {});
+    shards.delete(oldId);
+  }
+  return next;
+}
 
 export type LoadedSessions = {
   sessions: SessionMeta[];
@@ -36,7 +78,20 @@ export async function loadAll(): Promise<LoadedSessions> {
 }
 
 export async function loadMessages(id: string): Promise<UIMessage[] | null> {
-  return (await store.get<UIMessage[]>(messagesKey(id))) ?? null;
+  const sessionStore = shard(id);
+  const current = await sessionStore.get<UIMessage[]>("messages");
+  if (current) return current;
+
+  // Lazy, non-destructive migration. The legacy value remains until the shard
+  // has been flushed, so a crash can never turn migration into data loss.
+  const legacy = (await store.get<UIMessage[]>(messagesKey(id))) ?? null;
+  if (!legacy) return null;
+  await sessionStore.set("messages", legacy);
+  const version = markShardDirty(id);
+  await sessionStore.save();
+  clearShardVersion(id, version);
+  await store.delete(messagesKey(id));
+  return legacy;
 }
 
 export async function saveSessionsList(sessions: SessionMeta[]): Promise<void> {
@@ -66,18 +121,25 @@ function withoutMedia(messages: UIMessage[]): UIMessage[] {
 }
 
 export async function saveMessages(id: string, messages: UIMessage[]): Promise<void> {
-  await store.set(messagesKey(id), withoutMedia(messages));
+  await shard(id).set("messages", withoutMedia(messages));
+  markShardDirty(id);
 }
 
 /** Force a durable write of all pending store mutations. `autoSave: 200` only
  *  re-arms a 200ms timer, so an abrupt quit within that window loses the tail;
  *  explicit flush points call this to guarantee the write landed on disk. */
 export async function saveNow(): Promise<void> {
-  await store.save();
+  const dirty = [...dirtyShards.entries()];
+  await Promise.all([store.save(), ...dirty.map(([id]) => shard(id).save())]);
+  for (const [id, version] of dirty) clearShardVersion(id, version);
 }
 
 export async function deleteSessionData(id: string): Promise<void> {
-  await store.delete(messagesKey(id));
+  const sessionStore = shard(id);
+  await Promise.all([store.delete(messagesKey(id)), sessionStore.clear()]);
+  await sessionStore.save();
+  dirtyShards.delete(id);
+  shards.delete(id);
 }
 
 export function newSessionId(): string {

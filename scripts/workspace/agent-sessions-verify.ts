@@ -16,7 +16,9 @@ import {
   dayBucket,
   folderKeyOf,
   groupSessions,
+  historyFilterActive,
   historySections,
+  NO_HISTORY_FILTER,
   mostUrgent,
   openSessions,
   PINNED_SECTION,
@@ -71,6 +73,24 @@ ok("matches a title, case-insensitively", groupSessions(list, "RATE").length ===
 ok("matches the folder path", groupSessions(list, "work/api")[0]?.label === "api");
 ok("blank filter is no filter", groupSessions(list, "   ").length === 3);
 ok("no hit is an empty tree", groupSessions(list, "zzz").length === 0);
+ok(
+  "every word must match, each in any field",
+  groupSessions(list, "api rate").length === 1 && groupSessions(list, "api login").length === 0,
+);
+{
+  const branched = [
+    session({ id: "x", branch: "feat/checkout", title: "Cart" }),
+    session({ id: "y", agent: "codex", branch: null, title: "Cart" }),
+  ];
+  const hit = (q: string) =>
+    groupSessions(branched, q)
+      .flatMap((g) => g.sessions)
+      .map((s) => s.id)
+      .join();
+  ok("matches the branch", hit("checkout") === "x");
+  ok("matches the CLI's name", hit("codex") === "y" && hit("claude") === "x");
+  ok("matches the session id", hit("y") === "y");
+}
 
 console.log("\n[canResume] only from the folder the session ran in");
 ok("a session with its folder resumes", canResume(session({})));
@@ -154,6 +174,41 @@ ok(
   historySections([away], { ...base, filter: "zzz", pinnedKeys: new Set([sessionKey(away)]) })
     .length === 0,
 );
+
+console.log("\n[historySections] the filter menu");
+{
+  const only = (over: Partial<typeof NO_HISTORY_FILTER>) =>
+    ids(historySections(every, { ...base, only: { ...NO_HISTORY_FILTER, ...over } }));
+  ok("no filter is the whole list", only({}) === "here,sub,away,live,paned");
+  ok("one CLI only", only({ agent: "codex" }) === "paned" && only({ agent: "claude" }).length > 0);
+  ok("active within a day", only({ withinDays: 1 }) === "here,sub,away");
+  ok("active within a week keeps yesterday's", only({ withinDays: 7 }) === "here,sub,away,live");
+  const gone = session({ id: "gone", cwd: "D:/deleted", cwdMissing: true, modifiedMs: at(31, 6) });
+  ok(
+    "only what can still be resumed",
+    ids(
+      historySections([...every, gone], {
+        ...base,
+        only: { ...NO_HISTORY_FILTER, resumable: true },
+      }),
+    ) === "here,sub,away,live,paned",
+  );
+  ok(
+    "a filter and a search narrow together",
+    ids(
+      historySections(every, {
+        ...base,
+        filter: "other",
+        only: { ...NO_HISTORY_FILTER, withinDays: 1 },
+      }),
+    ) === "away",
+  );
+  ok("the trigger lights only when something is narrowed", !historyFilterActive(NO_HISTORY_FILTER));
+  ok(
+    "and any one choice lights it",
+    historyFilterActive({ ...NO_HISTORY_FILTER, resumable: true }),
+  );
+}
 
 console.log("\n[openSessions] which pane runs which session");
 {

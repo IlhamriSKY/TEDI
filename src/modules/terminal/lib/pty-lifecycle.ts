@@ -38,11 +38,15 @@ export function syncPtySize(s: Session): boolean {
  * batched every 100 ms instead of one webview message per daemon frame
  * (`HIDDEN_FLUSH` in the daemon client). A minimized or covered window counts
  * as hidden. Call after assigning `s.pty` and whenever `s.visible` changes.
+ *
+ * A pane floated into its own window is hidden here and showing there, fed from
+ * this session through `onOutputTap`. It counts as on screen, or the float
+ * would draw output and echo in 100 ms steps.
  */
 export function syncPtyVisible(s: Session): void {
   const pty = s.pty;
   if (!pty?.setVisible || s.disposed) return;
-  const visible = s.visible && document.visibilityState === "visible";
+  const visible = (s.visible || s.onOutputTap != null) && document.visibilityState === "visible";
   if (s.visibleSent?.pty === pty && s.visibleSent.visible === visible) return;
   s.visibleSent = { pty, visible };
   void pty.setVisible(visible).catch(() => {});

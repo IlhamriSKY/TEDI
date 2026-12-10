@@ -4,6 +4,7 @@
  * float host (modules/panes/floatHost) can forward output, replay scrollback,
  * report size, and inject input without threading refs through React.
  */
+import { syncPtyVisible } from "./pty-lifecycle";
 import { sessions } from "./sessionState";
 
 /** Subscribe to a leaf's raw PTY output. Returns an unsubscribe. No-op (still
@@ -15,8 +16,12 @@ export function subscribeTerminalOutput(
   const s = sessions.get(leafId);
   if (!s) return () => {};
   s.onOutputTap = fn;
+  // The tap is what makes a hidden pane count as on screen; see `syncPtyVisible`.
+  syncPtyVisible(s);
   return () => {
-    if (s.onOutputTap === fn) s.onOutputTap = null;
+    if (s.onOutputTap !== fn) return;
+    s.onOutputTap = null;
+    syncPtyVisible(s);
   };
 }
 

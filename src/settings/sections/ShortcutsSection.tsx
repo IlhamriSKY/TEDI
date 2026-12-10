@@ -131,7 +131,7 @@ export function ShortcutsSection() {
           onClick={() => setResetDialogOpen(true)}
         >
           <CornerUpLeft size={12} strokeWidth={2} />
-          Reset All
+          Reset all
         </Button>
       </div>
 
@@ -197,7 +197,7 @@ export function ShortcutsSection() {
               onClick={onResetAll}
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             >
-              Reset All
+              Reset all
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

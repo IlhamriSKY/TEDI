@@ -16,11 +16,22 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { IconTooltip } from "@/components/ui/icon-tooltip";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { toast } from "@/components/ui/toast";
 import { CliAgentIcon } from "@/components/CliAgentIcon";
 import { IconSwap } from "@/components/IconMorph";
+import { PanelSearchInput } from "@/components/PanelSearchInput";
 import { formatBytes } from "@/lib/format";
 import { type HostWatch } from "@/lib/hostWatch";
 import { basename, toForwardSlash } from "@/lib/path";
@@ -45,13 +56,16 @@ import {
   Folder,
   FolderSearch,
   GitBranch,
+  ListFilter,
   Pin,
   RefreshCw,
+  Search,
   Trash2,
 } from "lucide-react";
 import {
   memo,
   useCallback,
+  useDeferredValue,
   useEffect,
   useMemo,
   useReducer,
@@ -68,8 +82,10 @@ import {
   coldStatus,
   deleteSession,
   folderKeyOf,
+  historyFilterActive,
   historySections,
   listAllSessions,
+  NO_HISTORY_FILTER,
   listRunningSessions,
   listSessions,
   openSessions,
@@ -83,6 +99,7 @@ import {
   RUNNING_SECTION,
   type AgentRow,
   type AgentSession,
+  type HistoryFilter,
   type RunningSession,
   type SessionAgent,
 } from "./api";
@@ -109,6 +126,13 @@ let cached: AgentSession[] | null = null;
 let foldedDays = new Set<string>();
 let historyOpenCache = true;
 let onlyFolderCache = false;
+let historyFilterCache: HistoryFilter = NO_HISTORY_FILTER;
+/** The "when" choices of the History filter menu, as days back. */
+const HISTORY_AGES: { days: number; label: string }[] = [
+  { days: 1, label: "Last 24 hours" },
+  { days: 7, label: "Last 7 days" },
+  { days: 30, label: "Last 30 days" },
+];
 const SECTION_PAGE = 50;
 const AGENTS_TICK_MS = 30_000;
 const LIVENESS_MS = 3_000;
@@ -454,25 +478,35 @@ const HistoryBlock = memo(function HistoryBlock({
   const [folded, setFolded] = useState(foldedDays);
   const [shown, setShown] = useState<Record<string, number>>({});
   const setFold = (next: Set<string>) => setFolded((foldedDays = next));
+  // History's own search, beside the panel's one box: that one also narrows the
+  // workspace tree, and this list is where a session from last week is looked for.
+  const [searching, setSearching] = useState(false);
+  const [query, setQuery] = useState("");
+  const [only, setOnlyState] = useState(historyFilterCache);
+  const setOnly = (next: HistoryFilter) => setOnlyState((historyFilterCache = next));
+  const filtering = historyFilterActive(only);
 
   const pinnedKeys = usePreferencesStore((s) => s.pinnedAgentSessions);
 
   const scope = onlyFolder ? folderKey : null;
+  // Deferred, so a keystroke paints before hundreds of rows are matched again.
+  const search = useDeferredValue(`${filter} ${query}`.trim());
   const sections = useMemo(
     () =>
       historySections(sessions ?? [], {
-        filter,
+        filter: search,
         folderKey: scope,
         openKeys,
         pinnedKeys: new Set(pinnedKeys),
         now: Date.now(),
+        only,
       }),
-    [sessions, filter, scope, openKeys, pinnedKeys],
+    [sessions, search, scope, openKeys, pinnedKeys, only],
   );
   const count = sections.reduce((n, sec) => n + sec.cards.length, 0);
 
-  // A filter searches every section, so it opens them all while it is typed.
-  const isFolded = (label: string) => !filter && folded.has(label);
+  // A search looks in every section, so it opens them all while it is typed.
+  const isFolded = (label: string) => !search && folded.has(label);
   const allFolded = sections.length > 0 && sections.every((sec) => isFolded(sec.label));
   const now = Date.now();
 
@@ -485,6 +519,73 @@ const HistoryBlock = memo(function HistoryBlock({
         open={open}
         onToggle={() => setOpen((historyOpenCache = !open))}
       >
+        <IconTooltip label="Search history" side="bottom">
+          <Button
+            onClick={() => {
+              // Opening the search on a folded list would open a box over nothing.
+              if (!searching) setOpen((historyOpenCache = true));
+              else setQuery("");
+              setSearching(!searching);
+            }}
+            aria-label="Search history"
+            aria-pressed={searching}
+            variant="ghost"
+            size="icon"
+            className={cn("size-5", searching ? HEADER_TOGGLE_ACTIVE : HEADER_TOGGLE_IDLE)}
+          >
+            <Search size={12} strokeWidth={2} />
+          </Button>
+        </IconTooltip>
+        <DropdownMenu>
+          <IconTooltip label="Filter history" side="bottom">
+            <DropdownMenuTrigger asChild>
+              <Button
+                aria-label="Filter history"
+                variant="ghost"
+                size="icon"
+                className={cn("size-5", filtering ? HEADER_TOGGLE_ACTIVE : HEADER_TOGGLE_IDLE)}
+              >
+                <ListFilter size={12} strokeWidth={2} />
+              </Button>
+            </DropdownMenuTrigger>
+          </IconTooltip>
+          <DropdownMenuContent align="end" className="min-w-52">
+            <DropdownMenuLabel>Agent</DropdownMenuLabel>
+            <DropdownMenuRadioGroup
+              value={only.agent ?? "all"}
+              onValueChange={(v) =>
+                setOnly({ ...only, agent: v === "all" ? null : (v as SessionAgent) })
+              }
+            >
+              <DropdownMenuRadioItem value="all">All agents</DropdownMenuRadioItem>
+              {SESSION_AGENTS.map((a) => (
+                <DropdownMenuRadioItem key={a.id} value={a.id}>
+                  {a.label}
+                </DropdownMenuRadioItem>
+              ))}
+            </DropdownMenuRadioGroup>
+            <DropdownMenuSeparator />
+            <DropdownMenuLabel>Last active</DropdownMenuLabel>
+            <DropdownMenuRadioGroup
+              value={String(only.withinDays ?? 0)}
+              onValueChange={(v) => setOnly({ ...only, withinDays: Number(v) || null })}
+            >
+              <DropdownMenuRadioItem value="0">Any time</DropdownMenuRadioItem>
+              {HISTORY_AGES.map((age) => (
+                <DropdownMenuRadioItem key={age.days} value={String(age.days)}>
+                  {age.label}
+                </DropdownMenuRadioItem>
+              ))}
+            </DropdownMenuRadioGroup>
+            <DropdownMenuSeparator />
+            <DropdownMenuCheckboxItem
+              checked={only.resumable}
+              onCheckedChange={(v) => setOnly({ ...only, resumable: v === true })}
+            >
+              Can be resumed
+            </DropdownMenuCheckboxItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
         <IconTooltip
           label={
             folderKey
@@ -513,7 +614,7 @@ const HistoryBlock = memo(function HistoryBlock({
               aria-label={allFolded ? "Expand all sections" : "Collapse all sections"}
               variant="ghost"
               size="icon"
-              className="text-muted-foreground hover:text-foreground size-5"
+              className="tedi-header-optional text-muted-foreground hover:text-foreground size-5"
             >
               <IconSwap
                 active={allFolded ? 0 : 1}
@@ -537,6 +638,17 @@ const HistoryBlock = memo(function HistoryBlock({
           </Button>
         </IconTooltip>
       </BlockHeader>
+      {open && searching ? (
+        <PanelSearchInput
+          value={query}
+          onChange={setQuery}
+          onClose={() => {
+            setQuery("");
+            setSearching(false);
+          }}
+          placeholder="Search title, folder, branch"
+        />
+      ) : null}
       {open ? (
         <ScrollArea className="min-h-0 flex-1">
           <div className="px-1 pr-2.5 pb-1">
@@ -546,11 +658,13 @@ const HistoryBlock = memo(function HistoryBlock({
               <p className="text-muted-foreground px-1 py-1 text-[11px] break-words">{loadError}</p>
             ) : count === 0 ? (
               <p className="text-muted-foreground px-1 py-1 text-[11px]">
-                {filter
+                {search
                   ? "No session matches this search."
-                  : scope
-                    ? "No saved session from this folder."
-                    : "No saved Claude Code or Codex sessions yet."}
+                  : filtering
+                    ? "No session matches this filter."
+                    : scope
+                      ? "No saved session from this folder."
+                      : "No saved Claude Code or Codex sessions yet."}
               </p>
             ) : null}
             {sections.map((sec) => {
@@ -774,6 +888,11 @@ export const AgentSessionsPanel = memo(function AgentSessionsPanel({
 
   const merge = useCallback((agent: SessionAgent, part: AgentSession[]) => {
     setSessions((prev) => {
+      // The same list again is the common answer: Claude rewrites its registry
+      // on every state change, most of which touch no transcript. Keeping the
+      // array keeps History and all of its rows out of that render.
+      const held = (prev ?? []).filter((s) => s.agent === agent);
+      if (prev && JSON.stringify(held) === JSON.stringify(part)) return prev;
       const next = [...(prev ?? []).filter((s) => s.agent !== agent), ...part];
       next.sort((a, b) => b.modifiedMs - a.modifiedMs);
       return (cached = next);
@@ -820,17 +939,33 @@ export const AgentSessionsPanel = memo(function AgentSessionsPanel({
 
   useEffect(() => {
     if (collapsed) return;
+    // `refresh` reads both lists, so the first look at the registry asks only
+    // who is running; `loadLive` would read Claude's list a second time.
     void refresh();
     let gone = false;
     let watch: HostWatch | undefined;
-    void loadLive().then((live) => {
-      if (!gone && live) watch = watchTree(live.dir, () => void loadLive());
+    // The registry moves for every Claude on the machine, in this app or not.
+    // A hidden window notes that it did and catches up once when it is shown.
+    let stale = false;
+    const onChange = () => {
+      if (document.hidden) stale = true;
+      else void loadLive();
+    };
+    const onShown = () => {
+      if (document.hidden || !stale) return;
+      stale = false;
+      void loadLive();
+    };
+    document.addEventListener("visibilitychange", onShown);
+    void loadRunning().then((live) => {
+      if (!gone && live) watch = watchTree(live.dir, onChange);
     });
     return () => {
       gone = true;
       watch?.dispose();
+      document.removeEventListener("visibilitychange", onShown);
     };
-  }, [collapsed, refresh, loadLive]);
+  }, [collapsed, refresh, loadLive, loadRunning]);
 
   // A process that is killed or crashes writes nothing, so the watcher above never
   // hears it die and its row would stay until something else changed. Only while
@@ -864,16 +999,28 @@ export const AgentSessionsPanel = memo(function AgentSessionsPanel({
 
   // A pane starting or quitting a CLI changes which sessions are newest, and Codex
   // says so nowhere else; a state change inside a running one does not.
-  const paneSig = panes
-    .filter((p) => p.status?.tool === "claude" || p.status?.tool === "codex")
-    .map((p) => `${p.status?.tool}@${p.leafId}`)
-    .join("|");
-  const lastSig = useRef(paneSig);
+  const sigOf = (tool: SessionAgent) =>
+    panes
+      .filter((p) => p.status?.tool === tool)
+      .map((p) => p.leafId)
+      .join("|");
+  const claudeSig = sigOf("claude");
+  const codexSig = sigOf("codex");
+  const lastSig = useRef({ claude: claudeSig, codex: codexSig });
   useEffect(() => {
-    if (collapsed || lastSig.current === paneSig) return;
-    lastSig.current = paneSig;
-    void refresh();
-  }, [paneSig, collapsed, refresh]);
+    const prev = lastSig.current;
+    if (collapsed || (prev.claude === claudeSig && prev.codex === codexSig)) return;
+    lastSig.current = { claude: claudeSig, codex: codexSig };
+    // Codex's list is an app-server process and about a second of it, so it is
+    // read only when a Codex pane came or went. A Claude pane doing so needs
+    // Claude's list alone, which is a cached disk read.
+    if (prev.codex !== codexSig) void refresh();
+    else
+      void listSessions("claude").then(
+        (part) => merge("claude", part),
+        () => {},
+      );
+  }, [claudeSig, codexSig, collapsed, refresh, merge]);
 
   // A pane closing ends its process a moment later, so look now and once more,
   // rather than show it as running elsewhere until the next check.
@@ -914,7 +1061,11 @@ export const AgentSessionsPanel = memo(function AgentSessionsPanel({
   const anyRows = rows.length > 0;
   useEffect(() => {
     if (collapsed || !anyRows) return;
-    const timer = setInterval(tick, AGENTS_TICK_MS);
+    // Not while hidden: nobody reads a stale "4m", and the re-render it buys
+    // rebuilds the whole workspace tree.
+    const timer = setInterval(() => {
+      if (!document.hidden) tick();
+    }, AGENTS_TICK_MS);
     return () => clearInterval(timer);
   }, [collapsed, anyRows]);
 

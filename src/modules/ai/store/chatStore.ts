@@ -43,6 +43,7 @@ import {
 } from "../lib/sessions";
 import type { CompactStages } from "../lib/compact";
 import { disposeSessionShell } from "../tools/shell";
+import type { AgentRunMetrics } from "../lib/transport";
 import { createContextAwareTransport } from "../lib/transport";
 import type { ToolContext } from "../tools/tools";
 
@@ -121,6 +122,8 @@ export type AgentMeta = {
   error: string | null;
   usage: SessionUsage;
   lastCompact: LastCompact | null;
+  /** Latest local request accounting only. Never persisted or sent anywhere. */
+  runMetrics: AgentRunMetrics | null;
 };
 
 const ZERO_USAGE: SessionUsage = { input: 0, output: 0, cached: 0 };
@@ -132,6 +135,7 @@ const IDLE_META: AgentMeta = {
   error: null,
   usage: ZERO_USAGE,
   lastCompact: null,
+  runMetrics: null,
 };
 
 export type PendingSelection = {
@@ -544,6 +548,10 @@ function makeChat(sessionId: string): Chat<UIMessage> {
           },
         },
       }));
+    },
+    onRunMetrics: (runMetrics) => {
+      if (!isActiveSession()) return;
+      useChatStore.getState().patchAgentMeta({ runMetrics });
     },
     onCompact: ({ stages }) => {
       if (!isActiveSession()) return;

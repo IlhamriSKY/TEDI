@@ -9,15 +9,6 @@ import {
 import { type SshConnection } from "@/modules/ssh/connections";
 import { type PaneTab, type Tab } from "./tabTypes";
 
-export function titleFromUrl(url: string): string {
-  try {
-    const u = new URL(url);
-    return u.host || url;
-  } catch {
-    return url || "browser";
-  }
-}
-
 /** What an extension puts between its own name and the detail it is showing:
  *  "SQL Explorer · sakila", "API Client · checkout". */
 const EXT_TITLE_SEP = "·";

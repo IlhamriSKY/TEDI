@@ -32,6 +32,7 @@ import { callBridge } from "@/modules/automation/bridge";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 import { getMcpSurface } from "@/modules/settings/store";
 import { skillsLine } from "../lib/fileDefinitions";
+import { checkReadable } from "../lib/security";
 import { clampForModel, resolvePath, type ToolContext } from "./context";
 import { buildExtensionTools } from "./extensions";
 import { checkedShellCommand } from "./shell";
@@ -152,10 +153,31 @@ async function run(
 
   // Relative to the same folder the file tools resolve against, not to whatever the app has.
   if (found.tool === "lsp") a = { ...a, path: resolvePath(String(a.path), ctx.getCwd()) };
-  if (found.tool === "skill") a = { ...a, root: ctx.getWorkspaceRoot() ?? null };
+  // The same root the skill names in this tool's description were read from.
+  if (found.tool === "skill") {
+    a = { ...a, root: ctx.pinSessionWorkspaceRoot(ctx.getWorkspaceRoot()) ?? null };
+  }
 
-  const value = await HANDLERS[found.tool]((name, ...rest) => callBridge(name, rest), a);
+  const value = withheldBuffers(
+    found.tool,
+    a,
+    await HANDLERS[found.tool]((name, ...rest) => callBridge(name, rest), a),
+  );
   return found.select ? ((value as Record<string, unknown>)?.[found.select] ?? null) : value;
+}
+
+/**
+ * `read {source:"editors"}` hands back every open buffer, and an open buffer is
+ * a file read: `.env` open in a tab came back in full here, with no card, while
+ * `read_file` refuses the same path. The text is withheld under the file tools'
+ * own rule; the row stays, so the agent still knows the tab exists.
+ */
+function withheldBuffers(toolName: string, a: Record<string, unknown>, value: unknown): unknown {
+  if (toolName !== "read" || a.source !== "editors" || !Array.isArray(value)) return value;
+  return value.map((row: { path?: unknown }) => {
+    const verdict = typeof row?.path === "string" ? checkReadable(row.path) : { ok: true as const };
+    return verdict.ok ? row : { ...row, text: "", truncated: false, refused: verdict.reason };
+  });
 }
 
 /** Pressing Stop has to end the wait, or a `sh` sits in its poll loop until the timeout. */

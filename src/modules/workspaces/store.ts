@@ -450,24 +450,31 @@ export const useWorkspacesStore = create<State & Actions>((set, get) => {
     },
 
     saveWorkspaceTabs(id, tabs, activeTabIndex, liveTabCount) {
-      let changed = false;
+      const saved = get().workspaces.find((w) => w.id === id);
+      if (!saved) return;
+      // Anti-wipe safety net: refuse an EMPTY snapshot over a workspace that
+      // already has saved panes ONLY when the LIVE tabs were also empty
+      // (liveTabCount 0) - a transient/error state (an exit cascade, a
+      // mid-restore render, a switch flicker), never a real user action
+      // since closeTab always keeps >=1 tab. When liveTabCount > 0 the
+      // serialize is empty only because every remaining tab is session-only
+      // (ai-diff/scm/ext) - a legitimate "closed all panes", so persist it
+      // (else a deliberately closed pane revives on the next launch).
+      if (tabs.length === 0 && saved.tabs.length > 0 && (liveTabCount ?? 0) === 0) return;
+      // This runs after every change to the live tabs, and most of those change
+      // nothing that is saved: a pane taking focus, an editor going dirty.
+      // Replacing the list anyway re-rendered every subscriber a second time
+      // and sent the whole list to the store plugin twice.
+      if (
+        saved.activeTabIndex === activeTabIndex &&
+        JSON.stringify(saved.tabs) === JSON.stringify(tabs)
+      ) {
+        return;
+      }
       set({
-        workspaces: get().workspaces.map((w) => {
-          if (w.id !== id) return w;
-          // Anti-wipe safety net: refuse an EMPTY snapshot over a workspace that
-          // already has saved panes ONLY when the LIVE tabs were also empty
-          // (liveTabCount 0) - a transient/error state (an exit cascade, a
-          // mid-restore render, a switch flicker), never a real user action
-          // since closeTab always keeps >=1 tab. When liveTabCount > 0 the
-          // serialize is empty only because every remaining tab is session-only
-          // (ai-diff/scm/ext) - a legitimate "closed all panes", so persist it
-          // (else a deliberately closed pane revives on the next launch).
-          if (tabs.length === 0 && w.tabs.length > 0 && (liveTabCount ?? 0) === 0) return w;
-          changed = true;
-          return { ...w, tabs, activeTabIndex };
-        }),
+        workspaces: get().workspaces.map((w) => (w.id === id ? { ...w, tabs, activeTabIndex } : w)),
       });
-      if (changed) void stage();
+      void stage();
     },
 
     setWorkspacePinned(id, pinned) {

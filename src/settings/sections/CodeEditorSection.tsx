@@ -1,13 +1,5 @@
-import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { NumberInput } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { cn } from "@/lib/utils";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 import {
   EDITOR_FONT_SIZES,
@@ -28,9 +20,9 @@ import {
 import { Label } from "../components/Label";
 import { SectionHeader } from "../components/SectionHeader";
 import { SettingRow } from "../components/SettingRow";
+import { SettingSelect } from "../components/SettingSelect";
 import { SettingsAccordion } from "../components/SettingsAccordion";
 import { FormattersTable } from "./components/FormattersTable";
-import { ChevronDown } from "lucide-react";
 
 export function CodeEditorSection() {
   const editorTheme = usePreferencesStore((s) => s.editorTheme);
@@ -59,49 +51,24 @@ export function CodeEditorSection() {
           title="Editor theme"
           description="Syntax highlighting theme used inside the code editor and diff viewers."
         >
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button variant="outline" className="h-9 justify-between gap-2 px-2.5 text-[12px]">
-                <span>{EDITOR_THEME_LABELS[editorTheme]}</span>
-                <ChevronDown size={12} strokeWidth={2} className="opacity-70" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="min-w-[220px]">
-              {EDITOR_THEMES.map((t) => (
-                <DropdownMenuItem
-                  key={t}
-                  onSelect={() => onPickEditor(t)}
-                  className={cn("text-[12px]", t === editorTheme && "bg-accent/50")}
-                >
-                  {EDITOR_THEME_LABELS[t]}
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
+          <SettingSelect
+            label="Editor theme"
+            value={editorTheme}
+            options={EDITOR_THEMES.map((t) => ({ value: t, label: EDITOR_THEME_LABELS[t] }))}
+            onChange={onPickEditor}
+          />
         </SettingRow>
         <SettingRow
           title="Font size"
           description="Base code editor and diff text size. Zoom further with Ctrl + / Ctrl -."
         >
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button variant="outline" className="h-9 justify-between gap-2 px-2.5 text-[12px]">
-                <span>{editorFontSize} px</span>
-                <ChevronDown size={12} strokeWidth={2} className="opacity-70" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="min-w-25">
-              {EDITOR_FONT_SIZES.map((size) => (
-                <DropdownMenuItem
-                  key={size}
-                  onSelect={() => void setEditorFontSize(size)}
-                  className={cn("text-[12px]", size === editorFontSize && "bg-accent/50")}
-                >
-                  {size} px
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
+          <SettingSelect
+            label="Editor font size"
+            value={editorFontSize}
+            fallback={`${editorFontSize} px`}
+            options={EDITOR_FONT_SIZES.map((size) => ({ value: size, label: `${size} px` }))}
+            onChange={(size) => void setEditorFontSize(size)}
+          />
         </SettingRow>
         <SettingRow
           title="Show minimap"

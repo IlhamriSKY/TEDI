@@ -5,6 +5,7 @@ import { cn } from "@/lib/utils";
 import type { GitChange } from "../types";
 import { ChangeRow } from "./ChangeRow";
 import { CornerUpLeft } from "lucide-react";
+import { memo } from "react";
 
 type Props = {
   title: string;
@@ -27,8 +28,12 @@ type Props = {
  * before the panel could do its one job. A file is opened by clicking its row,
  * into a diff tab: there is no inline per-file expander either, so the panel
  * never renders a diff nobody clicked.
+ *
+ * Memoized, and every handler it is given must be stable: the panel that owns
+ * it also owns the commit message, so without this each keystroke in that box
+ * re-rendered every row of every section.
  */
-export function ChangeSection({
+export const ChangeSection = memo(function ChangeSection({
   title,
   changes,
   onSetStaged,
@@ -114,12 +119,12 @@ export function ChangeSection({
             key={c.relative + ":" + c.status + ":" + (c.staged ? "s" : "w")}
             change={c}
             busy={busy}
-            onClickDiff={onClickDiff ? (pin) => onClickDiff(c, pin) : undefined}
-            onDiscard={onDiscardOne ? () => onDiscardOne(c) : undefined}
-            onToggleStage={onSetStaged ? (staged) => onSetStaged([c], staged) : undefined}
+            onClickDiff={onClickDiff}
+            onDiscard={onDiscardOne}
+            onSetStaged={onSetStaged}
           />
         ))}
       </ul>
     </div>
   );
-}
+});

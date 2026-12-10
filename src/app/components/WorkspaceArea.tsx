@@ -160,7 +160,11 @@ export function WorkspaceArea({
           <Overlay hidden={view === "kanban" || (!activePaneTab && view === "tabs")}>
             <PaneStack
               tabs={tabs}
-              activeId={activeId}
+              // Kanban covers the stack with `invisible`, which keeps every
+              // layout box: the active tab's terminals went on holding a GL
+              // context and rendering each frame into a canvas nobody could
+              // see. No active tab here means each pane hides itself properly.
+              activeId={view === "kanban" ? -1 : activeId}
               registerTerminalHandle={paneHandles.registerTerminalHandle}
               onSearchReady={onSearchReady}
               onCwd={paneHandles.handleTerminalCwd}

@@ -148,7 +148,7 @@ export function TerminalThemePanel() {
               onClick={() => setShowPalette((v) => !v)}
               aria-expanded={showPalette}
             >
-              {showPalette ? "Hide palette" : "Customise palette"}
+              {showPalette ? "Hide palette" : "Customize palette"}
             </Button>
             <Button
               type="button"

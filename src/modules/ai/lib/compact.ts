@@ -36,6 +36,26 @@ type ToolPart = {
  *  Stage 2's inner loop from O(N^2) JSON.stringify into O(N) amortized. */
 const bytesCache = new WeakMap<ModelMessage & object, number>();
 
+/**
+ * What one image or file part is charged as, in characters (about 1,500
+ * tokens). A provider prices media by its pixels, not by the length of its
+ * base64, and counting the base64 made one screenshot of 180 KB read as 60,000
+ * tokens: enough on its own to trip compaction on every step that followed.
+ */
+const MEDIA_PART_CHARS = 6_000;
+
+/** The size of a tool result as the model is billed for it. */
+function outputChars(output: unknown): number {
+  const o = output as { type?: unknown; value?: unknown } | null | undefined;
+  if (o?.type !== "content" || !Array.isArray(o.value)) return JSON.stringify(output ?? "").length;
+  let n = 0;
+  for (const part of o.value as { type?: unknown; text?: unknown }[]) {
+    n +=
+      part?.type === "text" && typeof part.text === "string" ? part.text.length : MEDIA_PART_CHARS;
+  }
+  return n;
+}
+
 function bytesForMessage(m: ModelMessage): number {
   const key = m as ModelMessage & object;
   const cached = bytesCache.get(key);
@@ -45,7 +65,7 @@ function bytesForMessage(m: ModelMessage): number {
   else if (Array.isArray(m.content)) {
     for (const part of m.content as ToolPart[]) {
       if (part.type === "text" && typeof part.text === "string") n += (part.text as string).length;
-      else if (part.type === "tool-result") n += JSON.stringify(part.output ?? "").length;
+      else if (part.type === "tool-result") n += outputChars(part.output);
       else if (part.type === "tool-call") n += JSON.stringify(part.input ?? "").length;
       else n += 64;
     }
@@ -551,12 +571,37 @@ const CACHED_PROVIDER_COMPACTION_FLOOR = 0.75;
 export function compactStepMessages(
   messages: ModelMessage[],
   provider?: ProviderId,
+  contextLimit?: number,
 ): ModelMessage[] {
+  const budget = stepBudget(provider, contextLimit);
   if (provider && providerHasPromptCache(provider)) {
     const tokens = approxBytes(messages) / 4;
-    if (tokens < RESEND_COMPACTION_BUDGET * CACHED_PROVIDER_COMPACTION_FLOOR) return messages;
+    if (tokens < budget * CACHED_PROVIDER_COMPACTION_FLOOR) return messages;
   }
-  return compactModelMessagesDetailed(messages, RESEND_COMPACTION_BUDGET, {
+  return compactModelMessagesDetailed(messages, budget, {
     skipHardDrop: true,
   }).messages;
+}
+
+/** Providers whose cache makes a re-sent prefix nearly free: an explicit
+ *  breakpoint (Anthropic) or a keyed prefix cache (OpenAI, ChatGPT). */
+const STRONG_CACHE: ReadonlySet<ProviderId> = new Set(["anthropic", "openai", "chatgpt"]);
+
+/** The most a strongly cached provider's steps are allowed to grow to before
+ *  they are compacted, whatever the model's window. */
+const CACHED_STEP_BUDGET_CAP = 200_000;
+
+/**
+ * The between-step budget. `RESEND_COMPACTION_BUDGET` everywhere, except on a
+ * strongly cached provider with a window that has room: there the flat 80K
+ * meant every step past 60K tokens was compacted, from the raw history, so the
+ * elision point moved on nearly every step and everything after it was billed
+ * at write price again, on models with 400K of window to spare. Those now run
+ * to three quarters of the smaller of their window and the cap before the
+ * first elision. Weakly cached gateways keep the flat budget: a larger re-send
+ * costs them more than it saves.
+ */
+function stepBudget(provider: ProviderId | undefined, contextLimit: number | undefined): number {
+  if (!provider || !contextLimit || !STRONG_CACHE.has(provider)) return RESEND_COMPACTION_BUDGET;
+  return Math.max(RESEND_COMPACTION_BUDGET, Math.min(contextLimit, CACHED_STEP_BUDGET_CAP));
 }
