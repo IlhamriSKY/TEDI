@@ -54,10 +54,7 @@ pub(super) fn looks_like_path(s: &str) -> bool {
         return true;
     }
     let bytes = s.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return true;
-    }
-    false
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 pub(super) fn looks_like_github_ref(s: &str) -> bool {
