@@ -4,6 +4,76 @@ All notable changes to **TEDI**. Format follows [Keep a Changelog](https://keepa
 
 > TEDI is a fork of [crynta/terax-ai](https://github.com/crynta/terax-ai), starting from upstream **Terax v0.5.9**. Earlier history belongs to the upstream project: see [Terax CHANGELOG](https://github.com/crynta/terax-ai/blob/main/CHANGELOG.md).
 
+## [0.4.87] - 11-12-2026
+
+### Fixed
+
+- **Memory no longer grows with every tab switch.** The terminal's WebGL renderer left a timer running
+  when it was released, and that timer kept the whole renderer alive: its drawing surface, its GPU
+  context and its glyph atlas. TEDI releases the renderer whenever a pane is hidden, so each switch
+  away from a focused terminal leaked one. A window open for a day with seven terminals held 1,599
+  canvases, eleven of them on screen, and 631 MB of canvas memory. The stale GPU contexts were also
+  what pushed live panes past the browser's limit and left them blank. See
+  [webgl.ts](src/modules/terminal/lib/webgl.ts).
+- **A slow repository no longer piles up git processes.** When a status ran past its time limit, only
+  Git for Windows' launcher was stopped and the real `git.exe` ran on, while the panel asked again
+  every 2.5 seconds. One large repository with Git LFS files reached 30 `git.exe` and 28 `git-lfs` at
+  once. A status that overruns is now really stopped, is not asked again for five minutes, and a slow
+  repository is refreshed less often, in proportion to what its last status cost. Its listing also
+  gets 30 seconds instead of 3, so such a repository shows its changes at all. See
+  [status.rs](src-tauri/src/modules/git/status.rs) and [repoWatch.ts](src/modules/scm/repoWatch.ts).
+- **Terminals in a workspace you switched away from release their GPU context** and stop receiving
+  output one small message at a time. The same goes for the terminals behind the kanban view.
+- **A terminal floated into its own window updates smoothly again.** Its output arrived in 100 ms steps.
+- **Typing a commit message stays fast with many changed files.** Every key used to redraw every row of
+  the change list, and opening one commit redrew all 500 rows of the history graph.
+- **A long reply from Claude Sonnet 5 is no longer cut off** at 4,096 tokens.
+- **A screenshot in a chat no longer forces the conversation to be compacted.** It was counted by the
+  length of its data rather than as one image.
+- **Download rows in the browser keep updating** after the tab that started them has closed.
+
+### Changed
+
+- **Git reads are faster on Windows.** Status, diff, log and blame now run `git.exe` itself instead of
+  going through its launcher, which was over a third of each call: 80 ms down to 44 ms for the smallest
+  one. Anything that writes, runs a hook or talks to a remote still goes through the launcher.
+- **Coming back to the window no longer re-reads everything.** Source Control and the file tree refresh
+  only what changed while TEDI was in the background, and nothing when nothing did.
+- **Source Control runs fewer git processes.** Line counts are read only for the side that has rows:
+  one process for a clean tree instead of three.
+- **Long agent sessions keep their prompt cache.** On Anthropic, OpenAI and ChatGPT, earlier tool
+  results are no longer trimmed between steps while the model still has plenty of room, which had made
+  each step past about 60,000 tokens re-send the conversation at full price. Skills and custom agents
+  are read from the folder the chat started in, so focusing another project does not change the tool
+  list mid-conversation.
+- **A browser tab in the background costs less.** A hidden tab no longer redraws its position on every
+  key press, and the ad blocker's lists are loaded when a page is first shown rather than at launch.
+- **Settings are tidier.** Every drop-down in a settings row has the same size, the Theme sections say
+  what they hold, and commands shown in descriptions are set as code. The "Restore window position"
+  switch is gone: it never did anything, the window has always been restored.
+
+### Added
+
+- **Search and filter in History.** The History list has its own search, which matches a session's
+  title, folder, branch, agent and id, several words at once, and a filter for one agent, for sessions
+  active in the last day, week or month, and for sessions that can still be resumed. See
+  [AgentSessionsPanel.tsx](src/modules/agentSessions/AgentSessionsPanel.tsx).
+- **Appearance, content zoom and approval mode in Settings.** Appearance chooses between following the
+  system, light and dark, which was the only way back to "system" once the header button had been
+  used. Content zoom sets the terminal and editor zoom that Ctrl + and Ctrl - change. Approval mode
+  shows and sets what the agent may do without asking.
+
+### Security
+
+- **An agent cannot change what runs on save, or its own standing instructions.** Formatter commands,
+  custom instructions and the notification sounds joined the settings an agent is refused.
+- **File transfers and scheduled commands always ask.** "Always allow" on one SFTP listing used to
+  cover every later upload, download and delete, and one on a scheduled command covered any command.
+- **An open file that the agent may not read stays unread.** Reading the open editors returned the text
+  of a file such as `.env` that `read_file` refuses.
+- **The browser's automation channel accepts only the calls the browser itself makes**, which keeps
+  cookie and storage access for every signed-in site out of its reach.
+
 ## [0.4.86] - 11-11-2026
 
 ### Fixed
